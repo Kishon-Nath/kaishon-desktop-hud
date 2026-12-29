@@ -19,8 +19,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure CMake (MSVC 2022 x64)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Configure CMake (MSVC x64)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsVer = ""
+          if (Test-Path $vswhere) {
+            $vsVer = & $vswhere -latest -products * -property installationVersion
+            Write-Host "Detected Visual Studio installationVersion: $vsVer"
+            $vsName = & $vswhere -latest -products * -property displayName
+            Write-Host "Detected Visual Studio displayName: $vsName"
+          }
+          if ($vsVer -like "17.*") {
+            Write-Host "Using generator: Visual Studio 17 2022"
+            cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          } elseif ($vsVer -like "18.*") {
+            Write-Host "Using generator: Visual Studio 18 2026"
+            cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+          } else {
+            cmake -S . -B build -A x64
+          }
 
       - name: Build Release
         run: cmake --build build --config Release --parallel
