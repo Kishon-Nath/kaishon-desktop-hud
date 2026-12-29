@@ -15,6 +15,7 @@ constexpr const wchar_t* kStartupValueName = L"KaishonHUD";
 
 enum TrayMenuId : UINT {
     ID_TRAY_TOGGLE_SYSMON = 4001,
+    ID_TRAY_TOGGLE_TASKBAR,
     ID_TRAY_DOCK_AUTO_REVEAL,
     ID_TRAY_DOCK_DESKTOP_ONLY,
     ID_TRAY_SELECT_MUSIC_FOLDER,
@@ -66,26 +67,22 @@ HICON TrayManager::CreateAppTrayIcon() {
             uint8_t a = 0, r = 0, g = 0, b = 0;
             if (rr_dist <= 0.5f) {
                 a = 255;
-                // Obsidian navy background
                 r = 12;
                 g = 16;
                 b = 26;
 
-                // Subtle rim border
                 if (rr_dist > -1.3f) {
                     r = 64;
                     g = 90;
                     b = 128;
                 }
 
-                // Glowing cyan HUD ring
                 const float cdist = std::sqrt((x - half) * (x - half) + (y - half) * (y - half));
                 if (cdist >= 6.0f && cdist <= 9.0f) {
                     r = 56;
                     g = 189;
                     b = 248;
                 } else if (cdist <= 3.0f) {
-                    // Emerald center dot
                     r = 16;
                     g = 185;
                     b = 129;
@@ -124,7 +121,7 @@ bool TrayManager::Initialize(HWND owner_hwnd, TrayCallbacks callbacks) {
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = WM_APP_TRAY_ICON;
     nid_.hIcon = tray_icon_;
-    wcscpy_s(nid_.szTip, L"Kaishon Desktop HUD");
+    wcscpy_s(nid_.szTip, L"Kaishon Desktop HUD v2.0");
 
     added_ = Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
     if (added_) {
@@ -160,7 +157,7 @@ void TrayManager::Shutdown() {
 bool TrayManager::HandleMessage(UINT msg, WPARAM /*wparam*/, LPARAM lparam) {
     if (taskbar_created_msg_ != 0 && msg == taskbar_created_msg_) {
         ReAddIcon();
-        return true;
+        return false; // allow ControllerWndProc to also trigger TaskbarManager watchdog
     }
 
     if (msg != WM_APP_TRAY_ICON) {
@@ -182,6 +179,7 @@ void TrayManager::ShowContextMenu() {
     }
 
     const bool sysmon_on = callbacks_.is_sysmon_enabled ? callbacks_.is_sysmon_enabled() : false;
+    const bool hiding_tb = callbacks_.is_hiding_taskbar ? callbacks_.is_hiding_taskbar() : true;
     const DockZOrderMode dock_mode = callbacks_.get_dock_mode
                                          ? callbacks_.get_dock_mode()
                                          : DockZOrderMode::EdgeAutoReveal;
@@ -190,11 +188,15 @@ void TrayManager::ShowContextMenu() {
                 MF_STRING | (sysmon_on ? MF_CHECKED : MF_UNCHECKED),
                 ID_TRAY_TOGGLE_SYSMON,
                 sysmon_on ? L"System Monitor: ON" : L"System Monitor: OFF");
+    AppendMenuW(menu,
+                MF_STRING | (hiding_tb ? MF_CHECKED : MF_UNCHECKED),
+                ID_TRAY_TOGGLE_TASKBAR,
+                hiding_tb ? L"Custom Dock Mode (Ctrl+Alt+T)" : L"Native Taskbar Mode (Ctrl+Alt+T)");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(menu, MF_STRING | MF_UNCHECKED, ID_TRAY_DOCK_AUTO_REVEAL, L"Dock Mode: Edge Auto-Reveal");
-    AppendMenuW(menu, MF_STRING | MF_UNCHECKED, ID_TRAY_DOCK_DESKTOP_ONLY, L"Dock Mode: Desktop Only");
+    AppendMenuW(menu, MF_STRING | MF_UNCHECKED, ID_TRAY_DOCK_AUTO_REVEAL, L"Right Dock: Edge Auto-Reveal");
+    AppendMenuW(menu, MF_STRING | MF_UNCHECKED, ID_TRAY_DOCK_DESKTOP_ONLY, L"Right Dock: Desktop Only");
     CheckMenuRadioItem(menu,
                        ID_TRAY_DOCK_AUTO_REVEAL,
                        ID_TRAY_DOCK_DESKTOP_ONLY,
@@ -211,7 +213,7 @@ void TrayManager::ShowContextMenu() {
     AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_CONFIG_FOLDER, L"Open Config Folder");
     AppendMenuW(menu, MF_STRING, ID_TRAY_ABOUT, L"About Kaishon Desktop HUD");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit (Ctrl+Alt+Q)");
 
     POINT pt = {};
     GetCursorPos(&pt);
@@ -225,6 +227,9 @@ void TrayManager::ShowContextMenu() {
     switch (cmd) {
         case ID_TRAY_TOGGLE_SYSMON:
             if (callbacks_.on_toggle_sysmon) callbacks_.on_toggle_sysmon();
+            break;
+        case ID_TRAY_TOGGLE_TASKBAR:
+            if (callbacks_.on_toggle_taskbar) callbacks_.on_toggle_taskbar();
             break;
         case ID_TRAY_DOCK_AUTO_REVEAL:
             if (callbacks_.on_set_dock_mode) callbacks_.on_set_dock_mode(DockZOrderMode::EdgeAutoReveal);

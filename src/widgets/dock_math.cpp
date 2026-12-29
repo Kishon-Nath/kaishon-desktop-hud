@@ -113,6 +113,20 @@ DockLayout ComputeCenteredLayout(const std::vector<float>& scales,
     return layout;
 }
 
+int HitTestLayoutAxis(float coord, const DockLayout& layout, float half_gap_tolerance) {
+    if (!std::isfinite(coord) || layout.items.empty()) {
+        return -1;
+    }
+    const float tol = std::max(0.0f, std::isfinite(half_gap_tolerance) ? half_gap_tolerance : 0.0f);
+    for (size_t i = 0; i < layout.items.size(); ++i) {
+        const auto& item = layout.items[i];
+        if (coord >= (item.start - tol) && coord <= (item.start + item.size + tol)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 } // namespace dock_math
 
 } // namespace kaishon

@@ -12,8 +12,8 @@ namespace {
 constexpr const wchar_t* kSysMonClass = L"KaishonHUD_SysMon";
 constexpr UINT_PTR kTimerPoll = 1;
 constexpr UINT kPollIntervalMs = 2000;
-constexpr float kWidthDip = 440.0f;
-constexpr float kHeightDip = 156.0f;
+constexpr float kWidthDip = 410.0f;
+constexpr float kHeightDip = 136.0f;
 constexpr float kMarginDip = 16.0f;
 } // namespace
 
@@ -84,20 +84,12 @@ void SysMonWindow::CreateTextFormats() {
                            DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, &fmt_pct_);
     gfx_->CreateTextFormat(gfx_->MonoFontFamily(), 9.5f, DWRITE_FONT_WEIGHT_NORMAL,
                            DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, &fmt_extra_);
-    gfx_->CreateTextFormat(gfx_->UiFontFamily(), 9.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    gfx_->CreateTextFormat(gfx_->UiFontFamily(), 10.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, &fmt_proc_title_);
-    gfx_->CreateTextFormat(gfx_->UiFontFamily(), 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, &fmt_proc_name_);
-    gfx_->CreateTextFormat(gfx_->MonoFontFamily(), 13.0f, DWRITE_FONT_WEIGHT_BOLD,
+    gfx_->CreateTextFormat(gfx_->UiFontFamily(), 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, &fmt_proc_name_, true);
+    gfx_->CreateTextFormat(gfx_->MonoFontFamily(), 12.0f, DWRITE_FONT_WEIGHT_BOLD,
                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, &fmt_proc_val_);
-
-    if (fmt_proc_name_ && gfx_->DWriteFactory()) {
-        ComPtr<IDWriteInlineObject> ellipsis;
-        if (SUCCEEDED(gfx_->DWriteFactory()->CreateEllipsisTrimmingSign(fmt_proc_name_.Get(), &ellipsis))) {
-            DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-            fmt_proc_name_->SetTrimming(&trim, ellipsis.Get());
-        }
-    }
 }
 
 void SysMonWindow::Reposition() {
@@ -177,49 +169,40 @@ void SysMonWindow::DrawGraphRow(ID2D1DeviceContext* ctx,
                                 const wchar_t* extra_text,
                                 const std::array<float, kHistoryPoints>& history,
                                 D2D1_COLOR_F accent) {
-    ComPtr<ID2D1SolidColorBrush> text_primary;
-    ComPtr<ID2D1SolidColorBrush> text_muted;
-    ComPtr<ID2D1SolidColorBrush> accent_brush;
-    ComPtr<ID2D1SolidColorBrush> fill_brush;
-    ComPtr<ID2D1SolidColorBrush> bg_brush;
-    ctx->CreateSolidColorBrush(theme::kTextPrimary, &text_primary);
-    ctx->CreateSolidColorBrush(theme::kTextMuted, &text_muted);
-    ctx->CreateSolidColorBrush(accent, &accent_brush);
-    D2D1_COLOR_F area_color = accent;
-    area_color.a = 0.18f;
-    ctx->CreateSolidColorBrush(area_color, &fill_brush);
-    ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f), &bg_brush);
+    IDWriteFactory* dwrite = gfx_ ? gfx_->DWriteFactory() : nullptr;
 
     const float header_h = 15.0f;
     D2D1_RECT_F label_rc = D2D1::RectF(row_rect.left, row_rect.top, row_rect.left + 44.0f, row_rect.top + header_h);
-    ctx->DrawText(label, static_cast<UINT32>(wcslen(label)), fmt_label_.Get(), label_rc, text_muted.Get());
+    DrawShadowedText(ctx, dwrite, label, static_cast<uint32_t>(wcslen(label)),
+                     fmt_label_.Get(), label_rc, theme::kTextSecondary, false);
 
     if (extra_text && extra_text[0] != L'\0') {
-        D2D1_RECT_F extra_rc = D2D1::RectF(row_rect.left + 44.0f, row_rect.top, row_rect.right - 44.0f, row_rect.top + header_h);
-        ctx->DrawText(extra_text, static_cast<UINT32>(wcslen(extra_text)), fmt_extra_.Get(), extra_rc, text_muted.Get());
+        D2D1_RECT_F extra_rc = D2D1::RectF(row_rect.left + 42.0f, row_rect.top, row_rect.right - 42.0f, row_rect.top + header_h);
+        DrawShadowedText(ctx, dwrite, extra_text, static_cast<uint32_t>(wcslen(extra_text)),
+                         fmt_extra_.Get(), extra_rc, theme::kTextSecondary, false);
     }
 
     wchar_t pct_buf[16] = {};
     swprintf_s(pct_buf, L"%.0f%%", std::clamp(pct, 0.0, 100.0));
     D2D1_RECT_F pct_rc = D2D1::RectF(row_rect.right - 42.0f, row_rect.top, row_rect.right, row_rect.top + header_h);
-    ctx->DrawText(pct_buf, static_cast<UINT32>(wcslen(pct_buf)), fmt_pct_.Get(), pct_rc, accent_brush.Get());
+    DrawShadowedText(ctx, dwrite, pct_buf, static_cast<uint32_t>(wcslen(pct_buf)),
+                     fmt_pct_.Get(), pct_rc, accent, false);
 
-    const D2D1_RECT_F graph_rc = D2D1::RectF(row_rect.left, row_rect.top + header_h + 2.0f, row_rect.right, row_rect.bottom);
-    D2D1_ROUNDED_RECT bg_rr = D2D1::RoundedRect(graph_rc, 5.0f, 5.0f);
-    ctx->FillRoundedRectangle(&bg_rr, bg_brush.Get());
-
-    const float gw = graph_rc.right - graph_rc.left;
-    const float gh = graph_rc.bottom - graph_rc.top - 2.0f;
+    // Open floating sparkline — ZERO background box! Only a subtle 1px bottom baseline.
+    const float graph_top = row_rect.top + header_h + 2.0f;
+    const float graph_bottom = row_rect.bottom;
+    const float gw = row_rect.right - row_rect.left;
+    const float gh = graph_bottom - graph_top - 2.0f;
     if (gw <= 4.0f || gh <= 4.0f) {
         return;
     }
 
-    ComPtr<ID2D1Layer> clip_layer;
-    ComPtr<ID2D1RoundedRectangleGeometry> clip_geo;
-    if (gfx_ && gfx_->D2DFactory() &&
-        SUCCEEDED(gfx_->D2DFactory()->CreateRoundedRectangleGeometry(&bg_rr, &clip_geo))) {
-        ctx->PushLayer(D2D1::LayerParameters(graph_rc, clip_geo.Get()), nullptr);
-    }
+    // Subtle 1px shadowed baseline
+    DrawShadowedLine(ctx,
+                     D2D1::Point2F(row_rect.left, graph_bottom),
+                     D2D1::Point2F(row_rect.right, graph_bottom),
+                     theme::kHairline,
+                     1.0f);
 
     ComPtr<ID2D1PathGeometry> line_geo;
     ComPtr<ID2D1PathGeometry> area_geo;
@@ -231,34 +214,47 @@ void SysMonWindow::DrawGraphRow(ID2D1DeviceContext* ctx,
         if (SUCCEEDED(line_geo->Open(&line_sink)) && SUCCEEDED(area_geo->Open(&area_sink))) {
             const float step_x = gw / static_cast<float>(kHistoryPoints - 1);
             auto pt_y = [&](float val) {
-                return (graph_rc.bottom - 1.0f) - (std::clamp(val, 0.0f, 100.0f) / 100.0f) * gh;
+                return (graph_bottom - 1.0f) - (std::clamp(val, 0.0f, 100.0f) / 100.0f) * gh;
             };
 
-            const D2D1_POINT_2F p0 = D2D1::Point2F(graph_rc.left, pt_y(history[0]));
+            const D2D1_POINT_2F p0 = D2D1::Point2F(row_rect.left, pt_y(history[0]));
             line_sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-            area_sink->BeginFigure(D2D1::Point2F(graph_rc.left, graph_rc.bottom), D2D1_FIGURE_BEGIN_FILLED);
+            area_sink->BeginFigure(D2D1::Point2F(row_rect.left, graph_bottom), D2D1_FIGURE_BEGIN_FILLED);
             area_sink->AddLine(p0);
 
             for (size_t i = 1; i < kHistoryPoints; ++i) {
-                const D2D1_POINT_2F pt = D2D1::Point2F(graph_rc.left + i * step_x, pt_y(history[i]));
+                const D2D1_POINT_2F pt = D2D1::Point2F(row_rect.left + i * step_x, pt_y(history[i]));
                 line_sink->AddLine(pt);
                 area_sink->AddLine(pt);
             }
 
-            area_sink->AddLine(D2D1::Point2F(graph_rc.right, graph_rc.bottom));
+            area_sink->AddLine(D2D1::Point2F(row_rect.right, graph_bottom));
             area_sink->EndFigure(D2D1_FIGURE_END_CLOSED);
             line_sink->EndFigure(D2D1_FIGURE_END_OPEN);
 
             line_sink->Close();
             area_sink->Close();
 
-            ctx->FillGeometry(area_geo.Get(), fill_brush.Get());
-            ctx->DrawGeometry(line_geo.Get(), accent_brush.Get(), 1.5f);
-        }
-    }
+            // Vertical gradient fill fading from 25% accent alpha at top to 0% at baseline.
+            D2D1_COLOR_F top_col = accent;
+            top_col.a = 0.25f;
+            D2D1_COLOR_F bot_col = accent;
+            bot_col.a = 0.0f;
+            D2D1_GRADIENT_STOP stops[2] = {
+                {0.0f, top_col},
+                {1.0f, bot_col}
+            };
+            ComPtr<ID2D1GradientStopCollection> stop_col;
+            ComPtr<ID2D1LinearGradientBrush> area_brush;
+            if (SUCCEEDED(ctx->CreateGradientStopCollection(stops, 2, &stop_col)) &&
+                SUCCEEDED(ctx->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, graph_top), D2D1::Point2F(0, graph_bottom)),
+                    stop_col.Get(), &area_brush))) {
+                ctx->FillGeometry(area_geo.Get(), area_brush.Get());
+            }
 
-    if (clip_geo) {
-        ctx->PopLayer();
+            DrawShadowedPath(ctx, line_geo.Get(), accent, 1.6f);
+        }
     }
 }
 
@@ -268,14 +264,14 @@ void SysMonWindow::Render() {
 
     const float w = surface_.WidthDip();
     const float h = surface_.HeightDip();
-    DrawGlassPanel(ctx, D2D1::RectF(0, 0, w, h), theme::kRadiusPanel);
+    IDWriteFactory* dwrite = gfx_ ? gfx_->DWriteFactory() : nullptr;
 
+    // 100% TRUE TRANSPARENCY: zero panel fill, zero panel border!
     const SystemSnapshot& snap = monitor_.Snapshot();
 
-    // Left section: 3 stacked mini sparkline/area graphs (~244px inner width)
-    const float pad = 12.0f;
-    const float left_w = 240.0f;
-    const float row_gap = 7.0f;
+    const float pad = 4.0f;
+    const float left_w = 236.0f;
+    const float row_gap = 9.0f;
     const float row_h = (h - pad * 2.0f - row_gap * 2.0f) / 3.0f;
 
     wchar_t mem_extra[32] = {};
@@ -290,49 +286,42 @@ void SysMonWindow::Render() {
     DrawGraphRow(ctx, D2D1::RectF(pad, pad + (row_h + row_gap) * 2.0f, pad + left_w, h - pad),
                  L"DISK", snap.disk_pct, nullptr, snap.disk_history, disk_color);
 
-    // Subtle 1px vertical divider
-    const float div_x = pad + left_w + 12.0f;
-    ComPtr<ID2D1SolidColorBrush> div_brush;
-    ctx->CreateSolidColorBrush(theme::kDivider, &div_brush);
-    ctx->DrawLine(D2D1::Point2F(div_x, pad + 4.0f), D2D1::Point2F(div_x, h - pad - 4.0f), div_brush.Get(), 1.0f);
+    // Subtle 1px vertical translucent hairline
+    const float div_x = pad + left_w + 13.0f;
+    DrawShadowedLine(ctx,
+                     D2D1::Point2F(div_x, pad + 6.0f),
+                     D2D1::Point2F(div_x, h - pad - 6.0f),
+                     theme::kDivider,
+                     1.0f);
 
-    // Right section: Top CPU & Top MEM consumers
+    // Right column: Grouped TOP CPU & TOP MEM consumers
     const float rx = div_x + 12.0f;
     const float rr = w - pad;
 
-    ComPtr<ID2D1SolidColorBrush> muted_brush;
-    ComPtr<ID2D1SolidColorBrush> primary_brush;
-    ComPtr<ID2D1SolidColorBrush> cyan_brush;
-    ComPtr<ID2D1SolidColorBrush> violet_brush;
-    ctx->CreateSolidColorBrush(theme::kTextMuted, &muted_brush);
-    ctx->CreateSolidColorBrush(theme::kTextPrimary, &primary_brush);
-    ctx->CreateSolidColorBrush(theme::kCpuCyan, &cyan_brush);
-    ctx->CreateSolidColorBrush(theme::kMemViolet, &violet_brush);
-
-    // TOP CPU block
     const wchar_t* cpu_hdr = L"TOP CPU";
-    ctx->DrawText(cpu_hdr, 7, fmt_proc_title_.Get(), D2D1::RectF(rx, pad + 4.0f, rr, pad + 18.0f), muted_brush.Get());
+    DrawShadowedText(ctx, dwrite, cpu_hdr, 7, fmt_proc_title_.Get(),
+                     D2D1::RectF(rx, pad + 4.0f, rr, pad + 18.0f), theme::kTextHeader, false);
     std::wstring cpu_name = Utf8ToWide(snap.top_procs.top_cpu_name);
-    ctx->DrawText(cpu_name.c_str(), static_cast<UINT32>(cpu_name.size()), fmt_proc_name_.Get(),
-                  D2D1::RectF(rx, pad + 20.0f, rr, pad + 39.0f), primary_brush.Get());
+    DrawShadowedText(ctx, dwrite, cpu_name.c_str(), static_cast<uint32_t>(cpu_name.size()), fmt_proc_name_.Get(),
+                     D2D1::RectF(rx, pad + 19.0f, rr, pad + 38.0f), theme::kTextPrimary, true);
     wchar_t cpu_val[32] = {};
     swprintf_s(cpu_val, L"%.1f%%", snap.top_procs.top_cpu_pct);
-    ctx->DrawText(cpu_val, static_cast<UINT32>(wcslen(cpu_val)), fmt_proc_val_.Get(),
-                  D2D1::RectF(rx, pad + 40.0f, rr, pad + 59.0f), cyan_brush.Get());
+    DrawShadowedText(ctx, dwrite, cpu_val, static_cast<uint32_t>(wcslen(cpu_val)), fmt_proc_val_.Get(),
+                     D2D1::RectF(rx, pad + 39.0f, rr, pad + 56.0f), theme::kCpuCyan, false);
 
-    // Subtle horizontal separator between Top CPU & Top MEM
+    // Subtle horizontal hairline divider
     const float mid_y = h * 0.5f;
-    ctx->DrawLine(D2D1::Point2F(rx, mid_y), D2D1::Point2F(rr, mid_y), div_brush.Get(), 1.0f);
+    DrawShadowedLine(ctx, D2D1::Point2F(rx, mid_y), D2D1::Point2F(rr, mid_y), theme::kDivider, 1.0f);
 
-    // TOP MEM block
     const wchar_t* mem_hdr = L"TOP MEM";
-    ctx->DrawText(mem_hdr, 7, fmt_proc_title_.Get(), D2D1::RectF(rx, mid_y + 10.0f, rr, mid_y + 24.0f), muted_brush.Get());
+    DrawShadowedText(ctx, dwrite, mem_hdr, 7, fmt_proc_title_.Get(),
+                     D2D1::RectF(rx, mid_y + 7.0f, rr, mid_y + 21.0f), theme::kTextHeader, false);
     std::wstring mem_name = Utf8ToWide(snap.top_procs.top_mem_name);
-    ctx->DrawText(mem_name.c_str(), static_cast<UINT32>(mem_name.size()), fmt_proc_name_.Get(),
-                  D2D1::RectF(rx, mid_y + 26.0f, rr, mid_y + 45.0f), primary_brush.Get());
+    DrawShadowedText(ctx, dwrite, mem_name.c_str(), static_cast<uint32_t>(mem_name.size()), fmt_proc_name_.Get(),
+                     D2D1::RectF(rx, mid_y + 22.0f, rr, mid_y + 41.0f), theme::kTextPrimary, true);
     std::wstring mem_val = Utf8ToWide(TopProcessCalculator::FormatBytes(snap.top_procs.top_mem_bytes));
-    ctx->DrawText(mem_val.c_str(), static_cast<UINT32>(mem_val.size()), fmt_proc_val_.Get(),
-                  D2D1::RectF(rx, mid_y + 46.0f, rr, mid_y + 65.0f), violet_brush.Get());
+    DrawShadowedText(ctx, dwrite, mem_val.c_str(), static_cast<uint32_t>(mem_val.size()), fmt_proc_val_.Get(),
+                     D2D1::RectF(rx, mid_y + 42.0f, rr, mid_y + 59.0f), theme::kMemViolet, false);
 
     surface_.EndDraw();
 }

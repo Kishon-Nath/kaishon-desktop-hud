@@ -74,6 +74,7 @@ HudConfig HudConfig::MakeDefault() {
     HudConfig cfg;
     cfg.sysmon_enabled = true;
     cfg.dock_mode = DockZOrderMode::EdgeAutoReveal;
+    cfg.hide_native_taskbar = true;
     cfg.music_folder.clear();
     cfg.music_volume = 0.75f;
     cfg.music_muted = false;
@@ -111,6 +112,9 @@ HudConfig HudConfig::FromJsonString(const std::string& json_text, bool* out_reco
     if (j.contains("dock_mode") && j["dock_mode"].is_string()) {
         cfg.dock_mode = DockModeFromString(j["dock_mode"].get<std::string>());
     }
+    if (j.contains("hide_native_taskbar") && j["hide_native_taskbar"].is_boolean()) {
+        cfg.hide_native_taskbar = j["hide_native_taskbar"].get<bool>();
+    }
     if (j.contains("music_folder") && j["music_folder"].is_string()) {
         cfg.music_folder = j["music_folder"].get<std::string>();
     }
@@ -142,6 +146,7 @@ std::string HudConfig::ToJsonString() const {
     json j;
     j["sysmon_enabled"] = sysmon_enabled;
     j["dock_mode"] = DockModeToString(dock_mode);
+    j["hide_native_taskbar"] = hide_native_taskbar;
     j["music_folder"] = music_folder;
     j["music_volume"] = std::clamp(music_volume, 0.0f, 1.0f);
     j["music_muted"] = music_muted;

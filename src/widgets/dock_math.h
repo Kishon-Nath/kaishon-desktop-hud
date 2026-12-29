@@ -50,6 +50,9 @@ DockLayout ComputeCenteredLayout(const std::vector<float>& scales,
                                  int separator_after_index = -1,
                                  float separator_width = 14.0f);
 
+// Hit-tests a coordinate along the dock's primary axis against the live reflowed/magnified rectangles.
+int HitTestLayoutAxis(float coord, const DockLayout& layout, float half_gap_tolerance = 4.0f);
+
 } // namespace dock_math
 
 } // namespace kaishon

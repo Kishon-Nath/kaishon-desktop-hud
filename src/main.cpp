@@ -2,6 +2,7 @@
 #include "core/graphics.h"
 #include "core/icon_cache.h"
 #include "core/smart_sleep.h"
+#include "core/taskbar_manager.h"
 #include "core/tray_manager.h"
 #include "widgets/bottom_dock_window.h"
 #include "widgets/music_window.h"
@@ -12,6 +13,7 @@
 #include <shellapi.h>
 
 #include <array>
+#include <cwchar>
 #include <filesystem>
 #include <string>
 
@@ -25,13 +27,20 @@ constexpr UINT_PTR kTimerEdgeReveal = 101;
 constexpr UINT kSmartSleepIntervalMs = 1000;
 constexpr UINT kEdgeRevealIntervalMs = 100;
 
+enum HotkeyId : int {
+    ID_HOTKEY_TOGGLE_TASKBAR = 1,
+    ID_HOTKEY_QUIT = 2
+};
+
 struct AppContext {
     HINSTANCE hinst = nullptr;
     HWND controller_hwnd = nullptr;
+    UINT msg_taskbar_created = 0;
 
     HudConfig config;
     std::wstring config_path;
 
+    TaskbarManager taskbar;
     GraphicsDevice gfx;
     IconCache icon_cache;
     TrayManager tray;
@@ -45,6 +54,7 @@ struct AppContext {
     bool sleeping = false;
     bool fullscreen_active = false;
     bool edge_timer_running = false;
+    bool shutdown_done = false;
 
     std::array<HWND, 5> OwnWindows() const {
         return {sysmon.Hwnd(), toggle.Hwnd(), music.Hwnd(), right_dock.Hwnd(), bottom_dock.Hwnd()};
@@ -73,6 +83,15 @@ struct AppContext {
         SaveCfg();
     }
 
+    void ToggleTaskbarMode() {
+        const bool hiding = taskbar.ToggleMode();
+        config.hide_native_taskbar = hiding;
+        bottom_dock.SetCustomTaskbarActive(hiding, fullscreen_active);
+        music.Reposition();
+        toggle.Reposition();
+        SaveCfg();
+    }
+
     void SetDockMode(DockZOrderMode mode) {
         config.dock_mode = mode;
         right_dock.SetDockMode(mode);
@@ -85,9 +104,19 @@ struct AppContext {
         // Keep music auto-advancing cleanly even while visuals sleep during fullscreen apps.
         music.CheckBackgroundTrackEnd();
 
+        // Keep Windows 11 native taskbar hidden if Explorer brought it back while in Custom Dock Mode.
+        taskbar.EnforceWatchdog();
+
         const auto own = OwnWindows();
-        fullscreen_active = IsFullscreenAppActive(own);
+        const bool now_fullscreen = IsFullscreenAppActive(own);
         const bool now_sleeping = IsDesktopOccludedOrFullscreen(own);
+
+        if (now_fullscreen != fullscreen_active) {
+            fullscreen_active = now_fullscreen;
+            if (config.hide_native_taskbar) {
+                bottom_dock.SetCustomTaskbarActive(true, fullscreen_active);
+            }
+        }
 
         if (now_sleeping != sleeping) {
             sleeping = now_sleeping;
@@ -111,7 +140,12 @@ struct AppContext {
     }
 
     void Shutdown() {
+        if (shutdown_done) return;
+        shutdown_done = true;
+
         if (controller_hwnd) {
+            UnregisterHotKey(controller_hwnd, ID_HOTKEY_TOGGLE_TASKBAR);
+            UnregisterHotKey(controller_hwnd, ID_HOTKEY_QUIT);
             KillTimer(controller_hwnd, kTimerSmartSleep);
             if (edge_timer_running) {
                 KillTimer(controller_hwnd, kTimerEdgeReveal);
@@ -128,6 +162,9 @@ struct AppContext {
 
         icon_cache.Clear();
         gfx.Shutdown();
+
+        // Always guarantee native taskbar and original work area are restored on exit.
+        taskbar.RestoreNow();
 
         if (controller_hwnd) {
             DestroyWindow(controller_hwnd);
@@ -151,7 +188,22 @@ LRESULT CALLBACK ControllerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         if (app->tray.HandleMessage(msg, wparam, lparam)) {
             return 0;
         }
+        if (app->msg_taskbar_created != 0 && msg == app->msg_taskbar_created) {
+            app->taskbar.EnforceWatchdog();
+            return 0;
+        }
         switch (msg) {
+            case WM_HOTKEY:
+                if (wparam == ID_HOTKEY_TOGGLE_TASKBAR) {
+                    app->ToggleTaskbarMode();
+                    return 0;
+                }
+                if (wparam == ID_HOTKEY_QUIT) {
+                    app->taskbar.RestoreNow();
+                    PostQuitMessage(0);
+                    return 0;
+                }
+                break;
             case WM_TIMER:
                 if (wparam == kTimerSmartSleep) {
                     app->OnSmartSleepTick();
@@ -162,6 +214,13 @@ LRESULT CALLBACK ControllerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
                     return 0;
                 }
                 break;
+            case WM_QUERYENDSESSION:
+                return TRUE;
+            case WM_ENDSESSION:
+                if (wparam) {
+                    app->taskbar.RestoreNow();
+                }
+                return 0;
             case WM_SETTINGCHANGE:
             case WM_DISPLAYCHANGE:
                 app->sysmon.Reposition();
@@ -171,6 +230,7 @@ LRESULT CALLBACK ControllerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
                 app->bottom_dock.Reposition();
                 return 0;
             case WM_DESTROY:
+                app->taskbar.RestoreNow();
                 PostQuitMessage(0);
                 return 0;
             default:
@@ -184,9 +244,15 @@ LRESULT CALLBACK ControllerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
 
 } // namespace kaishon
 
-int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE /*prev*/, LPWSTR /*cmdline*/, int /*show*/) {
+int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE /*prev*/, LPWSTR cmdline, int /*show*/) {
     // 1. Per-monitor V2 DPI awareness on the very first line.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Emergency CLI recovery flag: bypasses single-instance mutex cleanly.
+    if (cmdline && wcsstr(cmdline, L"--restore-taskbar") != nullptr) {
+        kaishon::TaskbarManager::EmergencyRestoreAllTaskbars();
+        return 0;
+    }
 
     // 2. Single-instance guard.
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kaishon::kSingleInstanceMutex);
@@ -204,9 +270,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE /*prev*/, LPWSTR /*cmdline*/, int
 
     kaishon::AppContext app;
     app.hinst = hinst;
+    app.msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     kaishon::LoadConfig(app.config, app.config_path);
 
+    // 4. Hide native Windows 11 taskbar and expand work area BEFORE creating widgets.
+    app.taskbar.Initialize(app.config.hide_native_taskbar);
+
     if (!app.gfx.Initialize()) {
+        app.taskbar.RestoreNow();
         MessageBoxW(nullptr,
                     L"Failed to initialize Direct3D 11 / Direct2D / DirectComposition.",
                     L"Kaishon Desktop HUD",
@@ -241,6 +312,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE /*prev*/, LPWSTR /*cmdline*/, int
         return 1;
     }
 
+    // Register global hotkeys: Ctrl+Alt+T (toggle taskbar), Ctrl+Alt+Q (instant quit).
+    RegisterHotKey(app.controller_hwnd, kaishon::ID_HOTKEY_TOGGLE_TASKBAR, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'T');
+    RegisterHotKey(app.controller_hwnd, kaishon::ID_HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
+
     auto save_cb = [&app]() { app.SaveCfg(); };
 
     // Create the 5 independent micro-windows.
@@ -258,8 +333,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE /*prev*/, LPWSTR /*cmdline*/, int
     // System tray controller.
     kaishon::TrayCallbacks tray_cb;
     tray_cb.is_sysmon_enabled = [&app]() { return app.config.sysmon_enabled; };
+    tray_cb.is_hiding_taskbar = [&app]() { return app.taskbar.IsHidingTaskbar(); };
     tray_cb.get_dock_mode = [&app]() { return app.config.dock_mode; };
     tray_cb.on_toggle_sysmon = [&app]() { app.ToggleSysMon(); };
+    tray_cb.on_toggle_taskbar = [&app]() { app.ToggleTaskbarMode(); };
     tray_cb.on_set_dock_mode = [&app](kaishon::DockZOrderMode m) { app.SetDockMode(m); };
     tray_cb.on_select_music_folder = [&app]() { app.music.OpenFolderPicker(); };
     tray_cb.on_open_config_folder = [&app]() {
@@ -272,17 +349,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE /*prev*/, LPWSTR /*cmdline*/, int
     tray_cb.on_show_about = [&app]() {
         const std::wstring mem = kaishon::TrayManager::GetSelfMemorySummary();
         std::wstring msg =
-            L"Kaishon Desktop HUD v1.0.0\n"
+            L"Kaishon Desktop HUD v2.0\n"
             L"100% Native C++20 Win32 / Direct2D / DirectComposition\n\n"
             L"Current Working Set RAM: " + mem + L"\n"
+            L"Hotkeys: Ctrl+Alt+T (Taskbar) | Ctrl+Alt+Q (Quit)\n"
+            L"Recovery: KaishonHUD.exe --restore-taskbar\n"
             L"Config File: " + app.config_path;
-        MessageBoxW(nullptr, msg.c_str(), L"About Kaishon Desktop HUD", MB_ICONINFORMATION | MB_OK);
+        MessageBoxW(nullptr, msg.c_str(), L"About Kaishon Desktop HUD v2.0", MB_ICONINFORMATION | MB_OK);
     };
-    tray_cb.on_exit = []() { PostQuitMessage(0); };
+    tray_cb.on_exit = [&app]() {
+        app.taskbar.RestoreNow();
+        PostQuitMessage(0);
+    };
 
     app.tray.Initialize(app.controller_hwnd, std::move(tray_cb));
 
-    // Start 1000ms smart-sleep monitor and optional edge auto-reveal check.
+    // Start 1000ms smart-sleep + taskbar watchdog timer and edge auto-reveal timer.
     SetTimer(app.controller_hwnd, kaishon::kTimerSmartSleep, kaishon::kSmartSleepIntervalMs, nullptr);
     app.UpdateEdgeTimer();
 

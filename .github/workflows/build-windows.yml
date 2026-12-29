@@ -62,8 +62,8 @@ jobs:
           Write-Host "========================================="
           Write-Host "KaishonHUD.exe size: $bytes bytes ($kb KB / $mb MB)"
           Write-Host "========================================="
-          if ($bytes -ge 3.5MB) {
-            Write-Error "KaishonHUD.exe exceeded 3.5 MB budget ($mb MB)!"
+          if ($bytes -ge 1.5MB) {
+            Write-Error "KaishonHUD.exe exceeded 1.5 MB V2.0 budget ($mb MB)!"
             exit 1
           }
           "EXE_BYTES=$bytes" | Out-File -FilePath $env:GITHUB_ENV -Append

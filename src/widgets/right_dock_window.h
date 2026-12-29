@@ -35,6 +35,7 @@ private:
 
     void SyncScalesFromConfig();
     void UpdateAnimationTimer();
+    void StopAnimationTimer();
     void UpdateRegion(bool full_window);
     void SetTopmost(bool topmost);
     void OnAnimationTick();
@@ -62,16 +63,19 @@ private:
     bool hovered_ = false;
     bool tracking_leave_ = false;
     bool anim_timer_running_ = false;
+    bool timer_period_active_ = false;
     bool full_region_ = false;
     float cursor_y_dip_ = -1000.0f;
     int hovered_index_ = -1;
-    ULONGLONG last_tick_ms_ = 0;
+    LARGE_INTEGER qpc_freq_{};
+    LARGE_INTEGER last_qpc_{};
     float dpi_scale_ = 1.0f;
 
     std::vector<float> current_scales_;
     std::vector<float> target_scales_;
     std::vector<ULONGLONG> bounce_start_ms_;
     dock_math::DockLayout last_layout_;
+    std::vector<D2D1_RECT_F> last_icon_rects_;
 
     RECT last_pill_px_ = {};
     RECT monitor_rc_ = {};

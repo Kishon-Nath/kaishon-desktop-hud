@@ -54,8 +54,13 @@ private:
     void LoadTrackAtIndex(int index, bool auto_play);
     void HandleTrackEnded();
     void Render();
-    void DrawControlIcon(ID2D1DeviceContext* ctx, HitZone zone, const D2D1_RECT_F& rc, D2D1_COLOR_F color);
-    void UpdateTitleMetrics();
+    void DrawGlyphButton(ID2D1DeviceContext* ctx,
+                         const wchar_t* glyph,
+                         const D2D1_RECT_F& rc,
+                         IDWriteTextFormat* fmt,
+                         D2D1_COLOR_F color,
+                         bool hovered,
+                         float radius = 13.0f);
 
     HWND hwnd_ = nullptr;
     GraphicsDevice* gfx_ = nullptr;
@@ -81,11 +86,6 @@ private:
     std::array<float, kVisualizerBars> peak_levels_{};
     std::array<float, kVisualizerBars> peak_hold_vel_{};
 
-    // Marquee scroll state
-    float title_text_width_ = 0.0f;
-    float marquee_offset_ = 0.0f;
-    float marquee_pause_sec_ = 1.2f;
-
     // Layout rects in DIPs
     D2D1_RECT_F rc_title_{};
     D2D1_RECT_F rc_index_{};
@@ -105,6 +105,8 @@ private:
     ComPtr<IDWriteTextFormat> fmt_time_left_;
     ComPtr<IDWriteTextFormat> fmt_time_right_;
     ComPtr<IDWriteTextFormat> fmt_tooltip_;
+    ComPtr<IDWriteTextFormat> fmt_icon_16_;
+    ComPtr<IDWriteTextFormat> fmt_icon_20_;
 };
 
 } // namespace kaishon

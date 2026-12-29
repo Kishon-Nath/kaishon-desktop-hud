@@ -6,8 +6,8 @@ namespace kaishon {
 
 namespace {
 constexpr const wchar_t* kToggleClass = L"KaishonHUD_Toggle";
-constexpr float kWidthDip = 118.0f;
-constexpr float kHeightDip = 36.0f;
+constexpr float kWidthDip = 104.0f;
+constexpr float kHeightDip = 32.0f;
 constexpr float kMarginDip = 16.0f;
 } // namespace
 
@@ -45,8 +45,10 @@ bool ToggleWindow::Create(HINSTANCE hinst, GraphicsDevice& gfx, std::function<vo
         return false;
     }
 
-    gfx_->CreateTextFormat(gfx_->MonoFontFamily(), 11.5f, DWRITE_FONT_WEIGHT_BOLD,
+    gfx_->CreateTextFormat(gfx_->MonoFontFamily(), 11.0f, DWRITE_FONT_WEIGHT_BOLD,
                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, &fmt_text_);
+    gfx_->CreateTextFormat(gfx_->IconFontFamily(), 15.0f, DWRITE_FONT_WEIGHT_NORMAL,
+                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, &fmt_icon_);
 
     Reposition();
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
@@ -56,6 +58,7 @@ bool ToggleWindow::Create(HINSTANCE hinst, GraphicsDevice& gfx, std::function<vo
 
 void ToggleWindow::Destroy() {
     fmt_text_.Reset();
+    fmt_icon_.Reset();
     surface_.Shutdown();
     if (hwnd_) {
         DestroyWindow(hwnd_);
@@ -87,9 +90,7 @@ void ToggleWindow::Reposition() {
     const int margin = static_cast<int>(std::lround(kMarginDip * dpi_scale_));
 
     const int x = mi.rcMonitor.right - w - margin;
-    // Automatically clears the Windows taskbar when visible via SPI_GETWORKAREA.
-    const int bottom_anchor = work.bottom;
-    const int y = bottom_anchor - h - margin;
+    const int y = work.bottom - h - margin;
 
     surface_.Resize(w, h, dpi_scale_);
     SetWindowPos(hwnd_, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE);
@@ -101,40 +102,40 @@ void ToggleWindow::Render() {
 
     const float w = surface_.WidthDip();
     const float h = surface_.HeightDip();
-    const D2D1_COLOR_F fill = hovered_ ? D2D1::ColorF(24 / 255.0f, 32 / 255.0f, 48 / 255.0f, 0.84f)
-                                       : theme::kPanelFill;
-    const D2D1_COLOR_F accent = sysmon_enabled_ ? theme::kToggleOn : theme::kToggleOff;
-    DrawGlassPanel(ctx, D2D1::RectF(0, 0, w, h), theme::kRadiusButton, fill);
+    IDWriteFactory* dwrite = gfx_ ? gfx_->DWriteFactory() : nullptr;
 
-    // Subtle status glow + solid indicator dot
+    // Zero resting background! Subtle pill highlight ONLY on hover.
+    if (hovered_) {
+        DrawHoverHighlight(ctx, D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 1.0f), 14.0f);
+    }
+
+    const D2D1_COLOR_F accent = sysmon_enabled_ ? theme::kToggleOn : theme::kToggleOff;
+    const float cy = h * 0.5f;
+
+    // Floating Segoe Fluent Icons power glyph
+    D2D1_RECT_F icon_rc = D2D1::RectF(4.0f, 0.0f, 24.0f, h);
+    DrawShadowedText(ctx, dwrite, glyphs::kPower, 1, fmt_icon_.Get(), icon_rc,
+                     sysmon_enabled_ ? theme::kTextPrimary : theme::kTextSecondary, false);
+
+    // Glowing emerald / slate status dot with dark halo
+    ComPtr<ID2D1SolidColorBrush> halo_brush;
     ComPtr<ID2D1SolidColorBrush> glow_brush;
     ComPtr<ID2D1SolidColorBrush> dot_brush;
-    ComPtr<ID2D1SolidColorBrush> text_brush;
-    ComPtr<ID2D1SolidColorBrush> icon_brush;
-
     D2D1_COLOR_F glow = accent;
-    glow.a = sysmon_enabled_ ? 0.30f : 0.14f;
+    glow.a = sysmon_enabled_ ? 0.35f : 0.16f;
+    ctx->CreateSolidColorBrush(theme::kShadowPath, &halo_brush);
     ctx->CreateSolidColorBrush(glow, &glow_brush);
     ctx->CreateSolidColorBrush(accent, &dot_brush);
-    ctx->CreateSolidColorBrush(theme::kTextPrimary, &text_brush);
-    ctx->CreateSolidColorBrush(sysmon_enabled_ ? theme::kTextPrimary : theme::kTextMuted, &icon_brush);
 
-    const float cy = h * 0.5f;
-    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(17.0f, cy), 7.5f, 7.5f), glow_brush.Get());
-    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(17.0f, cy), 4.0f, 4.0f), dot_brush.Get());
+    const float dot_x = 30.0f;
+    if (halo_brush) ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, cy + 1.0f), 4.6f, 4.6f), halo_brush.Get());
+    if (glow_brush) ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, cy), 6.5f, 6.5f), glow_brush.Get());
+    if (dot_brush)  ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, cy), 3.6f, 3.6f), dot_brush.Get());
 
-    const wchar_t* label = sysmon_enabled_ ? L"SYS: ON" : L"SYS: OFF";
-    D2D1_RECT_F text_rc = D2D1::RectF(29.0f, 0.0f, w - 28.0f, h);
-    ctx->DrawText(label, static_cast<UINT32>(wcslen(label)), fmt_text_.Get(), text_rc, text_brush.Get());
-
-    // Minimal crisp power icon on the right
-    const float ix = w - 16.0f;
-    const float r = 5.5f;
-    ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ix, cy), r, r), icon_brush.Get(), 1.4f);
-    ComPtr<ID2D1SolidColorBrush> notch_brush;
-    ctx->CreateSolidColorBrush(fill, &notch_brush);
-    ctx->FillRectangle(D2D1::RectF(ix - 2.5f, cy - r - 2.0f, ix + 2.5f, cy - 1.0f), notch_brush.Get());
-    ctx->DrawLine(D2D1::Point2F(ix, cy - r - 1.0f), D2D1::Point2F(ix, cy + 0.5f), icon_brush.Get(), 1.6f);
+    const wchar_t* label = sysmon_enabled_ ? L"SYS ON" : L"SYS OFF";
+    D2D1_RECT_F text_rc = D2D1::RectF(39.0f, 0.0f, w - 4.0f, h);
+    DrawShadowedText(ctx, dwrite, label, static_cast<uint32_t>(wcslen(label)),
+                     fmt_text_.Get(), text_rc, theme::kTextPrimary, false);
 
     surface_.EndDraw();
 }

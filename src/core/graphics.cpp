@@ -103,6 +103,12 @@ bool GraphicsDevice::Initialize() {
         } else {
             mono_font_family_ = L"Consolas";
         }
+
+        if (FontFamilyExists(sys_fonts.Get(), L"Segoe Fluent Icons")) {
+            icon_font_family_ = L"Segoe Fluent Icons";
+        } else {
+            icon_font_family_ = L"Segoe MDL2 Assets";
+        }
     }
 
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory,
@@ -131,7 +137,8 @@ HRESULT GraphicsDevice::CreateTextFormat(const wchar_t* family,
                                          DWRITE_FONT_WEIGHT weight,
                                          DWRITE_TEXT_ALIGNMENT h_align,
                                          DWRITE_PARAGRAPH_ALIGNMENT v_align,
-                                         IDWriteTextFormat** out_format) const {
+                                         IDWriteTextFormat** out_format,
+                                         bool enable_ellipsis_trimming) const {
     if (!dwrite_factory_ || !out_format) {
         return E_POINTER;
     }
@@ -151,6 +158,15 @@ HRESULT GraphicsDevice::CreateTextFormat(const wchar_t* family,
     fmt->SetTextAlignment(h_align);
     fmt->SetParagraphAlignment(v_align);
     fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    if (enable_ellipsis_trimming) {
+        ComPtr<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(dwrite_factory_->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis))) {
+            DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            fmt->SetTrimming(&trim, ellipsis.Get());
+        }
+    }
+
     *out_format = fmt.Detach();
     return S_OK;
 }
@@ -318,19 +334,127 @@ bool WindowSurface::EndDraw() {
 }
 
 float GetWindowDpiScale(HWND hwnd) {
-    UINT dpi = 96;
-    if (hwnd) {
-        dpi = GetDpiForWindow(hwnd);
-    } else {
-        dpi = GetDpiForSystem();
-    }
+    UINT dpi = hwnd ? GetDpiForWindow(hwnd) : GetDpiForSystem();
     return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+}
+
+void DrawShadowedTextLayout(ID2D1DeviceContext* ctx,
+                            IDWriteTextLayout* layout,
+                            D2D1_POINT_2F origin,
+                            D2D1_COLOR_F color) {
+    if (!ctx || !layout) return;
+
+    ComPtr<ID2D1SolidColorBrush> shadow_brush;
+    ComPtr<ID2D1SolidColorBrush> fg_brush;
+    if (FAILED(ctx->CreateSolidColorBrush(theme::kShadowText, &shadow_brush)) ||
+        FAILED(ctx->CreateSolidColorBrush(color, &fg_brush))) {
+        return;
+    }
+
+    // Pass 1: Soft dark halo at (+0.0f, +1.5f) and (+1.0f, +1.0f).
+    ctx->DrawTextLayout(D2D1::Point2F(origin.x, origin.y + 1.5f), layout, shadow_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    ctx->DrawTextLayout(D2D1::Point2F(origin.x + 1.0f, origin.y + 1.0f), layout, shadow_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    // Pass 2: Crisp foreground ink at (0, 0).
+    ctx->DrawTextLayout(origin, layout, fg_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void DrawShadowedText(ID2D1DeviceContext* ctx,
+                      IDWriteFactory* dwrite,
+                      const wchar_t* text,
+                      uint32_t length,
+                      IDWriteTextFormat* format,
+                      const D2D1_RECT_F& rect,
+                      D2D1_COLOR_F color,
+                      bool ellipsis_trim) {
+    if (!ctx || !text || length == 0 || !format) return;
+
+    const float w = std::max(0.0f, rect.right - rect.left);
+    const float h = std::max(0.0f, rect.bottom - rect.top);
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    if (dwrite) {
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(dwrite->CreateTextLayout(text, length, format, w, h, &layout))) {
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (ellipsis_trim) {
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(format, &ellipsis))) {
+                    DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                    layout->SetTrimming(&trim, ellipsis.Get());
+                }
+            }
+            DrawShadowedTextLayout(ctx, layout.Get(), D2D1::Point2F(rect.left, rect.top), color);
+            return;
+        }
+    }
+
+    ComPtr<ID2D1SolidColorBrush> shadow_brush;
+    ComPtr<ID2D1SolidColorBrush> fg_brush;
+    ctx->CreateSolidColorBrush(theme::kShadowText, &shadow_brush);
+    ctx->CreateSolidColorBrush(color, &fg_brush);
+    if (shadow_brush) {
+        ctx->DrawText(text, length, format,
+                      D2D1::RectF(rect.left, rect.top + 1.5f, rect.right, rect.bottom + 1.5f),
+                      shadow_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        ctx->DrawText(text, length, format,
+                      D2D1::RectF(rect.left + 1.0f, rect.top + 1.0f, rect.right + 1.0f, rect.bottom + 1.0f),
+                      shadow_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    if (fg_brush) {
+        ctx->DrawText(text, length, format, rect, fg_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+}
+
+void DrawShadowedPath(ID2D1DeviceContext* ctx,
+                      ID2D1Geometry* geometry,
+                      D2D1_COLOR_F accent,
+                      float stroke_width) {
+    if (!ctx || !geometry) return;
+
+    ComPtr<ID2D1SolidColorBrush> shadow_brush;
+    ComPtr<ID2D1SolidColorBrush> fg_brush;
+    ctx->CreateSolidColorBrush(theme::kShadowPath, &shadow_brush);
+    ctx->CreateSolidColorBrush(accent, &fg_brush);
+
+    D2D1_MATRIX_3X2_F old_tx;
+    ctx->GetTransform(&old_tx);
+
+    if (shadow_brush) {
+        ctx->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, 1.5f) * old_tx);
+        ctx->DrawGeometry(geometry, shadow_brush.Get(), stroke_width + 2.0f);
+        ctx->SetTransform(old_tx);
+    }
+    if (fg_brush) {
+        ctx->DrawGeometry(geometry, fg_brush.Get(), stroke_width);
+    }
+}
+
+void DrawShadowedLine(ID2D1DeviceContext* ctx,
+                      D2D1_POINT_2F p0,
+                      D2D1_POINT_2F p1,
+                      D2D1_COLOR_F color,
+                      float stroke_width) {
+    if (!ctx) return;
+    ComPtr<ID2D1SolidColorBrush> shadow_brush;
+    ComPtr<ID2D1SolidColorBrush> fg_brush;
+    ctx->CreateSolidColorBrush(theme::kShadowPath, &shadow_brush);
+    ctx->CreateSolidColorBrush(color, &fg_brush);
+    if (shadow_brush) {
+        ctx->DrawLine(D2D1::Point2F(p0.x, p0.y + 1.2f),
+                      D2D1::Point2F(p1.x, p1.y + 1.2f),
+                      shadow_brush.Get(),
+                      stroke_width + 1.5f);
+    }
+    if (fg_brush) {
+        ctx->DrawLine(p0, p1, fg_brush.Get(), stroke_width);
+    }
 }
 
 void DrawRoundedRectFill(ID2D1DeviceContext* ctx,
                          const D2D1_RECT_F& rect,
                          float radius,
                          D2D1_COLOR_F color) {
+    if (!ctx) return;
     ComPtr<ID2D1SolidColorBrush> brush;
     if (FAILED(ctx->CreateSolidColorBrush(color, &brush))) {
         return;
@@ -344,6 +468,7 @@ void DrawRoundedRectStroke(ID2D1DeviceContext* ctx,
                            float radius,
                            D2D1_COLOR_F color,
                            float stroke_width) {
+    if (!ctx) return;
     ComPtr<ID2D1SolidColorBrush> brush;
     if (FAILED(ctx->CreateSolidColorBrush(color, &brush))) {
         return;
@@ -352,14 +477,45 @@ void DrawRoundedRectStroke(ID2D1DeviceContext* ctx,
     ctx->DrawRoundedRectangle(&rr, brush.Get(), stroke_width);
 }
 
-void DrawGlassPanel(ID2D1DeviceContext* ctx,
-                    const D2D1_RECT_F& rect,
-                    float radius,
-                    D2D1_COLOR_F fill,
-                    D2D1_COLOR_F border) {
+void DrawHoverHighlight(ID2D1DeviceContext* ctx,
+                        const D2D1_RECT_F& rect,
+                        float radius) {
     D2D1_RECT_F inset = D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f);
-    DrawRoundedRectFill(ctx, inset, radius, fill);
-    DrawRoundedRectStroke(ctx, inset, radius, border, 1.0f);
+    DrawRoundedRectFill(ctx, inset, radius, theme::kHoverFill);
+    DrawRoundedRectStroke(ctx, inset, radius, theme::kHoverBorder, 1.0f);
+}
+
+void DrawTooltipPill(ID2D1DeviceContext* ctx,
+                     const D2D1_RECT_F& rect,
+                     float radius) {
+    D2D1_RECT_F inset = D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f);
+    DrawRoundedRectFill(ctx, inset, radius, theme::kTooltipFill);
+    DrawRoundedRectStroke(ctx, inset, radius, theme::kTooltipBorder, 1.0f);
+}
+
+void DrawIconDropShadow(ID2D1DeviceContext* ctx,
+                        const D2D1_RECT_F& icon_rect) {
+    if (!ctx) return;
+    const float w = icon_rect.right - icon_rect.left;
+    const float h = icon_rect.bottom - icon_rect.top;
+    const float cx = (icon_rect.left + icon_rect.right) * 0.5f;
+    const float cy = icon_rect.bottom - h * 0.08f;
+    const float rx = w * 0.44f;
+    const float ry = std::max(4.0f, h * 0.16f);
+
+    D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, theme::kShadowIcon},
+        {1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)}
+    };
+    ComPtr<ID2D1GradientStopCollection> stop_col;
+    ComPtr<ID2D1RadialGradientBrush> radial;
+    if (SUCCEEDED(ctx->CreateGradientStopCollection(stops, 2, &stop_col))) {
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props =
+            D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), rx, ry);
+        if (SUCCEEDED(ctx->CreateRadialGradientBrush(props, stop_col.Get(), &radial))) {
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), radial.Get());
+        }
+    }
 }
 
 } // namespace kaishon

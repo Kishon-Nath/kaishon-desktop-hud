@@ -2,52 +2,13 @@
 
 #include "../core/config.h"
 
-#include <winternl.h>
-
 #include <algorithm>
-#include <cstddef>
 
 namespace kaishon {
 
 namespace {
 constexpr ULONG kSystemProcessInformation = 5;
 constexpr LONG kStatusInfoLengthMismatch = static_cast<LONG>(0xC0000004L);
-
-// Exact documented Windows x64 ABI layout for SYSTEM_PROCESS_INFORMATION
-// (winternl.h hides CreateTime/UserTime/KernelTime/WorkingSetSize inside Reserved arrays).
-struct KaishonSystemProcessInfo {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    LARGE_INTEGER WorkingSetPrivateSize;
-    ULONG HardFaultCount;
-    ULONG NumberOfThreadsHighWatermark;
-    ULONGLONG CycleTime;
-    LARGE_INTEGER CreateTime;
-    LARGE_INTEGER UserTime;
-    LARGE_INTEGER KernelTime;
-    UNICODE_STRING ImageName;
-    LONG BasePriority;
-    ULONG ReservedPad0;
-    HANDLE UniqueProcessId;
-    HANDLE InheritedFromUniqueProcessId;
-    ULONG HandleCount;
-    ULONG SessionId;
-    ULONG_PTR UniqueProcessKey;
-    SIZE_T PeakVirtualSize;
-    SIZE_T VirtualSize;
-    ULONG PageFaultCount;
-    ULONG ReservedPad1;
-    SIZE_T PeakWorkingSetSize;
-    SIZE_T WorkingSetSize;
-};
-
-#if defined(_M_X64) || defined(__x86_64__)
-static_assert(offsetof(KaishonSystemProcessInfo, UserTime) == 0x28, "UserTime offset mismatch");
-static_assert(offsetof(KaishonSystemProcessInfo, KernelTime) == 0x30, "KernelTime offset mismatch");
-static_assert(offsetof(KaishonSystemProcessInfo, ImageName) == 0x38, "ImageName offset mismatch");
-static_assert(offsetof(KaishonSystemProcessInfo, UniqueProcessId) == 0x50, "UniqueProcessId offset mismatch");
-static_assert(offsetof(KaishonSystemProcessInfo, WorkingSetSize) == 0x90, "WorkingSetSize offset mismatch");
-#endif
 
 uint64_t FileTimeToU64(const FILETIME& ft) {
     ULARGE_INTEGER uli = {};
@@ -90,15 +51,16 @@ bool SystemMonitor::Initialize() {
 
     if (PdhOpenQueryW(nullptr, 0, &pdh_query_) == ERROR_SUCCESS) {
         if (PdhAddEnglishCounterW(pdh_query_,
-                                  L"\\PhysicalDisk(_Total)\\% Disk Time",
+                                  L"\\PhysicalDisk(_Total)\\% Idle Time",
                                   0,
-                                  &pdh_disk_counter_) == ERROR_SUCCESS) {
+                                  &disk_idle_counter_) == ERROR_SUCCESS) {
+            // Warm up PDH immediately so the first visible sample is valid (never garbage or 100%).
             PdhCollectQueryData(pdh_query_);
-            pdh_primed_ = false;
+            pdh_primed_ = true;
         } else {
             PdhCloseQuery(pdh_query_);
             pdh_query_ = nullptr;
-            pdh_disk_counter_ = nullptr;
+            disk_idle_counter_ = nullptr;
         }
     }
 
@@ -111,7 +73,7 @@ void SystemMonitor::Shutdown() {
     if (pdh_query_) {
         PdhCloseQuery(pdh_query_);
         pdh_query_ = nullptr;
-        pdh_disk_counter_ = nullptr;
+        disk_idle_counter_ = nullptr;
     }
     pdh_primed_ = false;
     has_sys_times_ = false;
@@ -133,7 +95,6 @@ void SystemMonitor::ResetBaseline() {
 
     prev_wall_time_ = CurrentWallTime100ns();
     top_calc_.Reset();
-    // Prime process baseline once without reporting stale spikes.
     SampleTopProcesses(0);
 
     if (pdh_query_) {
@@ -196,7 +157,7 @@ void SystemMonitor::SampleMemory() {
 }
 
 double SystemMonitor::SampleDiskPercent() {
-    if (!pdh_query_ || !pdh_disk_counter_) {
+    if (!pdh_query_ || !disk_idle_counter_) {
         return 0.0;
     }
 
@@ -211,13 +172,13 @@ double SystemMonitor::SampleDiskPercent() {
 
     PDH_FMT_COUNTERVALUE value = {};
     DWORD type = 0;
-    if (PdhGetFormattedCounterValue(pdh_disk_counter_, PDH_FMT_DOUBLE, &type, &value) != ERROR_SUCCESS) {
+    if (PdhGetFormattedCounterValue(disk_idle_counter_, PDH_FMT_DOUBLE, &type, &value) != ERROR_SUCCESS) {
         return 0.0;
     }
     if (value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA) {
         return 0.0;
     }
-    return std::clamp(value.doubleValue, 0.0, 100.0);
+    return ComputeDiskActivePercentFromIdle(value.doubleValue);
 }
 
 TopProcessResult SystemMonitor::SampleTopProcesses(uint64_t delta_wall_100ns) {
@@ -264,7 +225,13 @@ TopProcessResult SystemMonitor::SampleTopProcesses(uint64_t delta_wall_100ns) {
             sample.pid = pid;
             sample.cpu_time_100ns = static_cast<uint64_t>(std::max<LONGLONG>(0, info->KernelTime.QuadPart)) +
                                     static_cast<uint64_t>(std::max<LONGLONG>(0, info->UserTime.QuadPart));
-            sample.working_set_bytes = static_cast<uint64_t>(info->WorkingSetSize);
+
+            // Use Private Working Set (offset 0x08), matching Windows 11 Task Manager.
+            if (info->WorkingSetPrivateSize.QuadPart > 0) {
+                sample.private_ws_bytes = static_cast<uint64_t>(info->WorkingSetPrivateSize.QuadPart);
+            } else {
+                sample.private_ws_bytes = static_cast<uint64_t>(info->PrivatePageCount);
+            }
 
             if (info->ImageName.Buffer && info->ImageName.Length > 0) {
                 const size_t wlen = info->ImageName.Length / sizeof(wchar_t);

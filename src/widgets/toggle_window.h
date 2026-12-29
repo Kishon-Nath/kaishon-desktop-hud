@@ -26,6 +26,7 @@ private:
     GraphicsDevice* gfx_ = nullptr;
     WindowSurface surface_;
     ComPtr<IDWriteTextFormat> fmt_text_;
+    ComPtr<IDWriteTextFormat> fmt_icon_;
 
     std::function<void()> on_toggle_;
     bool sysmon_enabled_ = true;

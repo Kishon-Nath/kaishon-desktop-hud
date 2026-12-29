@@ -17,8 +17,10 @@ constexpr UINT WM_APP_TRAY_ICON = WM_APP + 101;
 
 struct TrayCallbacks {
     std::function<bool()> is_sysmon_enabled;
+    std::function<bool()> is_hiding_taskbar;
     std::function<DockZOrderMode()> get_dock_mode;
     std::function<void()> on_toggle_sysmon;
+    std::function<void()> on_toggle_taskbar;
     std::function<void(DockZOrderMode)> on_set_dock_mode;
     std::function<void()> on_select_music_folder;
     std::function<void()> on_open_config_folder;

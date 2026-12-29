@@ -27,6 +27,7 @@ public:
     void SetOwnWindows(const std::array<HWND, 5>& own_windows);
 
     void SetDockMode(DockZOrderMode mode);
+    void SetCustomTaskbarActive(bool active, bool fullscreen_active);
     void SetSleeping(bool sleeping);
     void CheckEdgeReveal(const POINT& cursor, bool allow_reveal);
     void Reposition();
@@ -56,6 +57,7 @@ private:
     void RemoveHooks();
     void RefreshRunningWindows();
     void UpdateAnimationTimer();
+    void StopAnimationTimer();
     void UpdateRegion(bool full_window);
     void SetTopmost(bool topmost);
     void OnAnimationTick();
@@ -81,11 +83,16 @@ private:
     ComPtr<IDWriteTextFormat> fmt_tooltip_;
 
     std::array<HWND, 5> own_windows_{};
+    HWND last_external_fg_hwnd_ = nullptr;
+    DWORD self_pid_ = 0;
+
     HWINEVENTHOOK hook_obj_ = nullptr;
     HWINEVENTHOOK hook_fg_ = nullptr;
     HWINEVENTHOOK hook_name_ = nullptr;
 
     DockZOrderMode dock_mode_ = DockZOrderMode::EdgeAutoReveal;
+    bool custom_taskbar_active_ = true;
+    bool fullscreen_active_ = false;
     bool sleeping_ = false;
     bool raised_topmost_ = false;
     ULONGLONG leave_tick_ms_ = 0;
@@ -93,12 +100,14 @@ private:
     bool hovered_ = false;
     bool tracking_leave_ = false;
     bool anim_timer_running_ = false;
+    bool timer_period_active_ = false;
     bool reconcile_timer_running_ = false;
     bool refresh_debounce_active_ = false;
     bool full_region_ = false;
     float cursor_x_dip_ = -1000.0f;
     int hovered_index_ = -1;
-    ULONGLONG last_tick_ms_ = 0;
+    LARGE_INTEGER qpc_freq_{};
+    LARGE_INTEGER last_qpc_{};
     float dpi_scale_ = 1.0f;
 
     std::vector<DockItem> items_;
@@ -107,6 +116,7 @@ private:
     std::vector<float> target_scales_;
     std::vector<ULONGLONG> bounce_start_ms_;
     dock_math::DockLayout last_layout_;
+    std::vector<D2D1_RECT_F> last_icon_rects_;
 
     RECT last_pill_px_ = {};
     RECT monitor_rc_ = {};

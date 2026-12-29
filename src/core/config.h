@@ -10,6 +10,11 @@ enum class DockZOrderMode {
     DesktopOnly
 };
 
+enum class TaskbarMode {
+    CustomDock,
+    NativeTaskbar
+};
+
 struct DockAppEntry {
     std::string name;
     std::string path;
@@ -20,6 +25,7 @@ struct DockAppEntry {
 struct HudConfig {
     bool sysmon_enabled = true;
     DockZOrderMode dock_mode = DockZOrderMode::EdgeAutoReveal;
+    bool hide_native_taskbar = true;
 
     std::string music_folder;
     float music_volume = 0.75f;

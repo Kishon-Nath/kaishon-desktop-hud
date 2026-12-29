@@ -2,6 +2,7 @@
 
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -23,7 +24,7 @@ constexpr float kWindowHeightDip = 136.0f;
 constexpr float kBottomMarginDip = 6.0f;
 constexpr float kPillPadX = 12.0f;
 constexpr float kPillPadY = 9.0f;
-constexpr float kIconBottomInset = 12.0f;
+constexpr float kIconBottomInset = 14.0f;
 constexpr float kSeparatorWidth = 14.0f;
 constexpr float kBounceDurationMs = 300.0f;
 constexpr ULONGLONG kEdgeDropDelayMs = 350;
@@ -48,18 +49,31 @@ bool BottomDockWindow::Create(HINSTANCE hinst,
     config_ = &config;
     on_save_config_ = std::move(on_save_config);
     dock_mode_ = config_->dock_mode;
+    custom_taskbar_active_ = config_->hide_native_taskbar;
+    self_pid_ = GetCurrentProcessId();
+    QueryPerformanceFrequency(&qpc_freq_);
     g_bottom_dock_instance = this;
+
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid != self_pid_) {
+            last_external_fg_hwnd_ = fg;
+        }
+    }
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
     wc.lpszClassName = kBottomDockClass;
     RegisterClassExW(&wc);
 
+    // NO WS_EX_NOACTIVATE so clicks reliably acquire user-input foreground privilege on Windows 11.
     hwnd_ = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         kBottomDockClass,
         L"Kaishon Taskbar Dock",
         WS_POPUP,
@@ -79,11 +93,17 @@ bool BottomDockWindow::Create(HINSTANCE hinst,
     }
 
     gfx_->CreateTextFormat(gfx_->UiFontFamily(), 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, &fmt_tooltip_);
+                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, &fmt_tooltip_, true);
 
     InstallHooks();
     RefreshRunningWindows();
-    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+
+    if (custom_taskbar_active_) {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        SetTopmost(true);
+    } else {
+        ShowWindow(hwnd_, SW_HIDE);
+    }
     Render();
     UpdateRegion(false);
 
@@ -92,13 +112,21 @@ bool BottomDockWindow::Create(HINSTANCE hinst,
     return true;
 }
 
+void BottomDockWindow::StopAnimationTimer() {
+    if (hwnd_ && anim_timer_running_) {
+        KillTimer(hwnd_, kTimerAnim);
+        anim_timer_running_ = false;
+    }
+    if (timer_period_active_) {
+        timeEndPeriod(1);
+        timer_period_active_ = false;
+    }
+}
+
 void BottomDockWindow::Destroy() {
     RemoveHooks();
+    StopAnimationTimer();
     if (hwnd_) {
-        if (anim_timer_running_) {
-            KillTimer(hwnd_, kTimerAnim);
-            anim_timer_running_ = false;
-        }
         if (reconcile_timer_running_) {
             KillTimer(hwnd_, kTimerReconcile);
             reconcile_timer_running_ = false;
@@ -151,16 +179,24 @@ void CALLBACK BottomDockWindow::WinEventProc(HWINEVENTHOOK /*hook*/,
                                              LONG id_child,
                                              DWORD /*event_thread*/,
                                              DWORD /*event_time*/) {
-    if (!g_bottom_dock_instance) return;
-    if (event != EVENT_SYSTEM_FOREGROUND && (id_object != OBJID_WINDOW || id_child != CHILDID_SELF)) {
+    if (!g_bottom_dock_instance || !hwnd) return;
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != 0 && pid != g_bottom_dock_instance->self_pid_) {
+            g_bottom_dock_instance->last_external_fg_hwnd_ = hwnd;
+        }
+        g_bottom_dock_instance->ScheduleWindowRefresh();
         return;
     }
-    if (!hwnd) return;
+    if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
+        return;
+    }
     g_bottom_dock_instance->ScheduleWindowRefresh();
 }
 
 void BottomDockWindow::ScheduleWindowRefresh() {
-    if (!hwnd_ || sleeping_) return;
+    if (!hwnd_ || sleeping_ || !custom_taskbar_active_) return;
     if (!refresh_debounce_active_) {
         SetTimer(hwnd_, kTimerDebounce, kDebounceMs, nullptr);
         refresh_debounce_active_ = true;
@@ -169,9 +205,29 @@ void BottomDockWindow::ScheduleWindowRefresh() {
 
 void BottomDockWindow::SetDockMode(DockZOrderMode mode) {
     dock_mode_ = mode;
-    if (dock_mode_ == DockZOrderMode::DesktopOnly && raised_topmost_) {
+    if (!custom_taskbar_active_) return;
+    SetTopmost(!fullscreen_active_);
+}
+
+void BottomDockWindow::SetCustomTaskbarActive(bool active, bool fullscreen_active) {
+    custom_taskbar_active_ = active;
+    fullscreen_active_ = fullscreen_active;
+    if (!hwnd_) return;
+
+    if (!custom_taskbar_active_) {
+        hovered_ = false;
+        hovered_index_ = -1;
+        StopAnimationTimer();
         SetTopmost(false);
+        ShowWindow(hwnd_, SW_HIDE);
+        return;
     }
+
+    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    // Keep bottom dock accessible over maximized windows when replacing native taskbar,
+    // and automatically drop behind fullscreen games/D3D apps.
+    SetTopmost(!fullscreen_active_);
+    RefreshRunningWindows();
 }
 
 void BottomDockWindow::SetSleeping(bool sleeping) {
@@ -180,13 +236,12 @@ void BottomDockWindow::SetSleeping(bool sleeping) {
     if (sleeping_) {
         hovered_ = false;
         hovered_index_ = -1;
-        if (raised_topmost_) SetTopmost(false);
         if (reconcile_timer_running_ && hwnd_) {
             KillTimer(hwnd_, kTimerReconcile);
             reconcile_timer_running_ = false;
         }
-        UpdateAnimationTimer();
-    } else {
+        StopAnimationTimer();
+    } else if (custom_taskbar_active_) {
         if (hwnd_ && !reconcile_timer_running_) {
             SetTimer(hwnd_, kTimerReconcile, kReconcileMs, nullptr);
             reconcile_timer_running_ = true;
@@ -196,7 +251,7 @@ void BottomDockWindow::SetSleeping(bool sleeping) {
 }
 
 void BottomDockWindow::SetTopmost(bool topmost) {
-    if (!hwnd_ || raised_topmost_ == topmost) return;
+    if (!hwnd_) return;
     raised_topmost_ = topmost;
     SetWindowPos(hwnd_,
                  topmost ? HWND_TOPMOST : HWND_BOTTOM,
@@ -205,7 +260,12 @@ void BottomDockWindow::SetTopmost(bool topmost) {
 }
 
 void BottomDockWindow::CheckEdgeReveal(const POINT& cursor, bool allow_reveal) {
-    if (!hwnd_ || dock_mode_ == DockZOrderMode::DesktopOnly || !allow_reveal || sleeping_) {
+    if (!hwnd_ || !custom_taskbar_active_) {
+        return;
+    }
+
+    // In Custom Dock Mode replacing the native taskbar, stay topmost whenever not in fullscreen.
+    if (!allow_reveal) {
         if (raised_topmost_) {
             leave_tick_ms_ = 0;
             SetTopmost(false);
@@ -213,39 +273,14 @@ void BottomDockWindow::CheckEdgeReveal(const POINT& cursor, bool allow_reveal) {
         return;
     }
 
-    RECT wr = {};
-    if (!GetWindowRect(hwnd_, &wr)) return;
-
-    const int pill_left = wr.left + last_pill_px_.left;
-    const int pill_right = wr.left + last_pill_px_.right;
-    const int pill_top = wr.top + last_pill_px_.top;
-    const int pill_bottom = wr.top + last_pill_px_.bottom;
-
-    const bool near_bottom_edge = cursor.y >= (monitor_rc_.bottom - 3) &&
-                                  cursor.x >= (pill_left - 16) &&
-                                  cursor.x <= (pill_right + 16);
-    const bool inside_pill = cursor.x >= (pill_left - 16) &&
-                             cursor.x <= (pill_right + 16) &&
-                             cursor.y >= (pill_top - (hovered_ ? 24 : 4)) &&
-                             cursor.y <= (pill_bottom + 10);
-
-    if (near_bottom_edge || (raised_topmost_ && inside_pill)) {
-        leave_tick_ms_ = 0;
+    if (dock_mode_ == DockZOrderMode::EdgeAutoReveal || custom_taskbar_active_) {
         if (!raised_topmost_) {
             SetTopmost(true);
         }
         return;
     }
 
-    if (raised_topmost_) {
-        const ULONGLONG now = GetTickCount64();
-        if (leave_tick_ms_ == 0) {
-            leave_tick_ms_ = now;
-        } else if (now - leave_tick_ms_ >= kEdgeDropDelayMs) {
-            leave_tick_ms_ = 0;
-            SetTopmost(false);
-        }
-    }
+    (void)cursor;
 }
 
 bool BottomDockWindow::IsRealAppWindow(HWND hwnd) const {
@@ -328,7 +363,6 @@ HICON BottomDockWindow::GetWindowAppIcon(HWND hwnd) {
 void BottomDockWindow::RefreshRunningWindows() {
     if (!config_) return;
 
-    // Preserve existing scales keyed by normalized exe path so updates don't snap visually.
     std::unordered_map<std::wstring, float> old_scales;
     for (size_t i = 0; i < items_.size() && i < current_scales_.size(); ++i) {
         old_scales[items_[i].norm_key] = current_scales_[i];
@@ -337,7 +371,6 @@ void BottomDockWindow::RefreshRunningWindows() {
     std::vector<DockItem> new_items;
     std::unordered_map<std::wstring, size_t> key_to_idx;
 
-    // 1. Pinned apps on the left.
     for (const auto& pin : config_->bottom_dock_pinned) {
         DockItem item;
         item.pinned = true;
@@ -351,7 +384,6 @@ void BottomDockWindow::RefreshRunningWindows() {
     }
     pinned_count_ = static_cast<int>(new_items.size());
 
-    // 2. Enumerate live visible top-level user windows.
     struct EnumCtx {
         BottomDockWindow* self;
         std::vector<HWND> hwnds;
@@ -365,7 +397,16 @@ void BottomDockWindow::RefreshRunningWindows() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&enum_ctx));
 
-    HWND fg = GetForegroundWindow();
+    HWND active_ref = last_external_fg_hwnd_;
+    HWND cur_fg = GetForegroundWindow();
+    if (cur_fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(cur_fg, &pid);
+        if (pid != self_pid_) {
+            active_ref = cur_fg;
+            last_external_fg_hwnd_ = cur_fg;
+        }
+    }
 
     for (HWND h : enum_ctx.hwnds) {
         std::wstring exe = GetWindowExePath(h);
@@ -375,7 +416,7 @@ void BottomDockWindow::RefreshRunningWindows() {
         if (it != key_to_idx.end()) {
             auto& existing = new_items[it->second];
             existing.windows.push_back(h);
-            if (h == fg) existing.is_foreground = true;
+            if (h == active_ref) existing.is_foreground = true;
         } else {
             DockItem item;
             item.pinned = false;
@@ -386,7 +427,7 @@ void BottomDockWindow::RefreshRunningWindows() {
                 item.name = GetWindowTitleText(h);
             }
             item.windows.push_back(h);
-            item.is_foreground = (h == fg);
+            item.is_foreground = (h == active_ref);
             key_to_idx[key] = new_items.size();
             new_items.push_back(std::move(item));
         }
@@ -396,6 +437,7 @@ void BottomDockWindow::RefreshRunningWindows() {
     current_scales_.resize(items_.size());
     target_scales_.resize(items_.size());
     bounce_start_ms_.resize(items_.size(), 0);
+    last_icon_rects_.resize(items_.size());
     for (size_t i = 0; i < items_.size(); ++i) {
         auto it = old_scales.find(items_[i].norm_key);
         current_scales_[i] = (hovered_ && it != old_scales.end()) ? it->second : 1.0f;
@@ -450,12 +492,11 @@ void BottomDockWindow::UpdateRegion(bool full_window) {
         return;
     }
 
-    const int l = std::max(0, static_cast<int>(last_pill_px_.left) - 2);
-    const int t = std::max(0, static_cast<int>(last_pill_px_.top) - 2);
-    const int r = static_cast<int>(last_pill_px_.right) + 2;
-    const int b = static_cast<int>(last_pill_px_.bottom) + 2;
-    const int rad = static_cast<int>(std::lround(theme::kRadiusDock * dpi_scale_));
-    HRGN rgn = CreateRoundRectRgn(l, t, r, b, rad * 2, rad * 2);
+    const int l = std::max(0, static_cast<int>(last_pill_px_.left) - 4);
+    const int t = std::max(0, static_cast<int>(last_pill_px_.top) - 4);
+    const int r = static_cast<int>(last_pill_px_.right) + 4;
+    const int b = static_cast<int>(last_pill_px_.bottom) + 4;
+    HRGN rgn = CreateRectRgn(l, t, r, b);
     if (rgn && !SetWindowRgn(hwnd_, rgn, TRUE)) {
         DeleteObject(rgn);
     }
@@ -476,14 +517,17 @@ void BottomDockWindow::UpdateAnimationTimer() {
         }
     }
 
-    const bool should_run = !sleeping_ && (hovered_ || any_moving);
+    const bool should_run = custom_taskbar_active_ && !sleeping_ && (hovered_ || any_moving);
     if (should_run && !anim_timer_running_) {
-        last_tick_ms_ = GetTickCount64();
+        if (!timer_period_active_) {
+            timeBeginPeriod(1);
+            timer_period_active_ = true;
+        }
+        QueryPerformanceCounter(&last_qpc_);
         SetTimer(hwnd_, kTimerAnim, kAnimIntervalMs, nullptr);
         anim_timer_running_ = true;
     } else if (!should_run && anim_timer_running_) {
-        KillTimer(hwnd_, kTimerAnim);
-        anim_timer_running_ = false;
+        StopAnimationTimer();
         if (!hovered_) {
             UpdateRegion(false);
         }
@@ -491,9 +535,15 @@ void BottomDockWindow::UpdateAnimationTimer() {
 }
 
 void BottomDockWindow::OnAnimationTick() {
-    const ULONGLONG now = GetTickCount64();
-    const float dt = std::clamp(static_cast<float>(now - last_tick_ms_) / 1000.0f, 0.001f, 0.05f);
-    last_tick_ms_ = now;
+    LARGE_INTEGER now_qpc = {};
+    QueryPerformanceCounter(&now_qpc);
+    float dt = 0.016f;
+    if (qpc_freq_.QuadPart > 0 && now_qpc.QuadPart >= last_qpc_.QuadPart) {
+        dt = static_cast<float>(now_qpc.QuadPart - last_qpc_.QuadPart) /
+             static_cast<float>(qpc_freq_.QuadPart);
+    }
+    last_qpc_ = now_qpc;
+    dt = std::clamp(dt, 0.001f, 0.05f);
 
     const float cx = surface_.WidthDip() * 0.5f;
     const bool has_sep = (pinned_count_ > 0 && static_cast<size_t>(pinned_count_) < items_.size());
@@ -505,18 +555,17 @@ void BottomDockWindow::OnAnimationTick() {
                                                               sep_idx, kSeparatorWidth);
 
     for (size_t i = 0; i < target_scales_.size(); ++i) {
-        if (hovered_) {
-            target_scales_[i] = dock_math::ComputeTargetScale(cursor_x_dip_, rest_layout.items[i].center);
-        } else {
-            target_scales_[i] = 1.0f;
-        }
+        target_scales_[i] = hovered_
+                                ? dock_math::ComputeTargetScale(cursor_x_dip_, rest_layout.items[i].center)
+                                : 1.0f;
     }
 
     const bool moving = dock_math::StepScales(current_scales_, target_scales_, dt);
+    const ULONGLONG now_ms = GetTickCount64();
     bool bouncing = false;
     for (size_t i = 0; i < bounce_start_ms_.size(); ++i) {
         if (bounce_start_ms_[i] != 0) {
-            if (now - bounce_start_ms_[i] < static_cast<ULONGLONG>(kBounceDurationMs)) {
+            if (now_ms - bounce_start_ms_[i] < static_cast<ULONGLONG>(kBounceDurationMs)) {
                 bouncing = true;
             } else {
                 bounce_start_ms_[i] = 0;
@@ -535,14 +584,11 @@ void BottomDockWindow::OnAnimationTick() {
 }
 
 int BottomDockWindow::HitTestIcon(float x_dip, float y_dip) const {
-    const float h = surface_.HeightDip();
-    const float pill_top = h - (dock_math::kMaxIconSize + kPillPadY * 2.0f + 4.0f);
-    if (y_dip < pill_top - 8.0f || y_dip > h) {
-        return -1;
-    }
-    for (size_t i = 0; i < last_layout_.items.size(); ++i) {
-        const auto& item = last_layout_.items[i];
-        if (x_dip >= item.start - 4.0f && x_dip <= item.start + item.size + 4.0f) {
+    // Hit-test strictly against live magnified/reflowed icon rectangles from the last Render().
+    for (size_t i = 0; i < last_icon_rects_.size(); ++i) {
+        const auto& r = last_icon_rects_[i];
+        if (x_dip >= (r.left - 5.0f) && x_dip <= (r.right + 5.0f) &&
+            y_dip >= (r.top - 8.0f) && y_dip <= (r.bottom + 14.0f)) {
             return static_cast<int>(i);
         }
     }
@@ -555,11 +601,12 @@ void BottomDockWindow::Render() {
 
     const float w = surface_.WidthDip();
     const float h = surface_.HeightDip();
+    IDWriteFactory* dwrite = gfx_ ? gfx_->DWriteFactory() : nullptr;
     const size_t n = items_.size();
 
     if (n == 0) {
-        D2D1_RECT_F empty_rc = D2D1::RectF(w * 0.5f - 60.0f, h - 54.0f, w * 0.5f + 60.0f, h);
-        DrawGlassPanel(ctx, empty_rc, theme::kRadiusDock);
+        last_icon_rects_.clear();
+        D2D1_RECT_F empty_rc = D2D1::RectF(w * 0.5f - 60.0f, h - 48.0f, w * 0.5f + 60.0f, h);
         last_pill_px_ = {
             static_cast<LONG>(std::floor(empty_rc.left * dpi_scale_)),
             static_cast<LONG>(std::floor(empty_rc.top * dpi_scale_)),
@@ -575,6 +622,7 @@ void BottomDockWindow::Render() {
     last_layout_ = dock_math::ComputeCenteredLayout(current_scales_, w * 0.5f,
                                                     dock_math::kBaseIconSize, dock_math::kIconGap,
                                                     sep_idx, kSeparatorWidth);
+    last_icon_rects_.resize(n);
 
     float max_cur_size = dock_math::kBaseIconSize;
     for (const auto& it : last_layout_.items) {
@@ -584,35 +632,36 @@ void BottomDockWindow::Render() {
     const float pill_h = max_cur_size + kPillPadY * 2.0f + 4.0f;
     const float pill_left = std::max(4.0f, last_layout_.container_start - kPillPadX);
     const float pill_right = std::min(w - 4.0f, last_layout_.container_end + kPillPadX);
-    const D2D1_RECT_F pill_rc = D2D1::RectF(pill_left, h - pill_h, pill_right, h);
 
     last_pill_px_ = {
-        static_cast<LONG>(std::floor(pill_rc.left * dpi_scale_)),
-        static_cast<LONG>(std::floor(pill_rc.top * dpi_scale_)),
-        static_cast<LONG>(std::ceil(pill_rc.right * dpi_scale_)),
-        static_cast<LONG>(std::ceil(pill_rc.bottom * dpi_scale_))
+        static_cast<LONG>(std::floor(pill_left * dpi_scale_)),
+        static_cast<LONG>(std::floor((h - pill_h) * dpi_scale_)),
+        static_cast<LONG>(std::ceil(pill_right * dpi_scale_)),
+        static_cast<LONG>(std::ceil(h * dpi_scale_))
     };
 
-    DrawGlassPanel(ctx, pill_rc, theme::kRadiusDock);
+    // 100% TRUE TRANSPARENCY: zero gray container box! Floating icons + soft per-icon drop shadows.
 
-    // Subtle 1px vertical separator between pinned apps and unpinned running windows.
+    // Subtle 1px shadowed vertical separator between pinned apps and unpinned running windows.
     if (has_sep && static_cast<size_t>(sep_idx) < last_layout_.items.size()) {
         const auto& left_item = last_layout_.items[static_cast<size_t>(sep_idx)];
         const float sep_x = left_item.start + left_item.size + (dock_math::kIconGap + kSeparatorWidth) * 0.5f;
-        ComPtr<ID2D1SolidColorBrush> sep_brush;
-        ctx->CreateSolidColorBrush(theme::kDivider, &sep_brush);
-        ctx->DrawLine(D2D1::Point2F(sep_x, pill_rc.top + 12.0f),
-                      D2D1::Point2F(sep_x, pill_rc.bottom - 14.0f),
-                      sep_brush.Get(), 1.0f);
+        DrawShadowedLine(ctx,
+                         D2D1::Point2F(sep_x, h - kIconBottomInset - 36.0f),
+                         D2D1::Point2F(sep_x, h - kIconBottomInset - 4.0f),
+                         theme::kDivider,
+                         1.0f);
     }
 
+    ComPtr<ID2D1SolidColorBrush> dot_halo;
     ComPtr<ID2D1SolidColorBrush> dot_bg;
     ComPtr<ID2D1SolidColorBrush> dot_fg;
     ComPtr<ID2D1SolidColorBrush> glow_fg;
-    ctx->CreateSolidColorBrush(theme::kTextMuted, &dot_bg);
+    ctx->CreateSolidColorBrush(theme::kShadowPath, &dot_halo);
+    ctx->CreateSolidColorBrush(theme::kTextPrimary, &dot_bg);
     ctx->CreateSolidColorBrush(theme::kCpuCyan, &dot_fg);
     D2D1_COLOR_F glow_c = theme::kCpuCyan;
-    glow_c.a = 0.35f;
+    glow_c.a = 0.42f;
     ctx->CreateSolidColorBrush(glow_c, &glow_fg);
 
     const ULONGLONG now = GetTickCount64();
@@ -636,6 +685,10 @@ void BottomDockWindow::Render() {
             place.start + place.size,
             bottom_anchor + bounce_y);
 
+        last_icon_rects_[i] = dst;
+
+        DrawIconDropShadow(ctx, dst);
+
         ID2D1Bitmap* bmp = icon_cache_ ? icon_cache_->GetIconForPath(ctx, item_data.exe_path) : nullptr;
         if (!bmp && !item_data.windows.empty() && icon_cache_) {
             HICON hicon = GetWindowAppIcon(item_data.windows.front());
@@ -647,46 +700,46 @@ void BottomDockWindow::Render() {
         if (bmp) {
             ctx->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         } else {
-            DrawRoundedRectFill(ctx, dst, 8.0f, theme::kHoverFill);
+            DrawHoverHighlight(ctx, dst, 10.0f);
         }
 
-        // Running / Foreground indicator dots centered below icon.
+        // Crisp indicator under icon: 14x3 #38BDF8 glowing pill (active) or 4px #FFFFFF dot w/ halo (running).
         const float dot_y = h - 6.0f;
         if (item_data.is_foreground) {
-            D2D1_RECT_F glow_rc = D2D1::RectF(place.center - 8.5f, dot_y - 3.5f, place.center + 8.5f, dot_y + 3.5f);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(glow_rc, 3.5f, 3.5f), glow_fg.Get());
-            D2D1_RECT_F pill_dot = D2D1::RectF(place.center - 6.0f, dot_y - 1.5f, place.center + 6.0f, dot_y + 1.5f);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(pill_dot, 1.5f, 1.5f), dot_fg.Get());
+            D2D1_RECT_F glow_rc = D2D1::RectF(place.center - 9.5f, dot_y - 3.5f, place.center + 9.5f, dot_y + 3.5f);
+            if (glow_fg) ctx->FillRoundedRectangle(D2D1::RoundedRect(glow_rc, 3.5f, 3.5f), glow_fg.Get());
+            D2D1_RECT_F pill_dot = D2D1::RectF(place.center - 7.0f, dot_y - 1.5f, place.center + 7.0f, dot_y + 1.5f);
+            if (dot_fg) ctx->FillRoundedRectangle(D2D1::RoundedRect(pill_dot, 1.5f, 1.5f), dot_fg.Get());
         } else if (!item_data.windows.empty()) {
-            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(place.center, dot_y), 2.0f, 2.0f), dot_bg.Get());
+            if (dot_halo) ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(place.center, dot_y + 1.0f), 3.0f, 3.0f), dot_halo.Get());
+            if (dot_bg) ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(place.center, dot_y), 2.0f, 2.0f), dot_bg.Get());
         }
     }
 
-    // Floating tooltip pill above currently hovered icon.
+    // Tight tooltip pill ONLY on hover above currently hovered icon.
     if (hovered_ && hovered_index_ >= 0 && static_cast<size_t>(hovered_index_) < n && fmt_tooltip_) {
-        const auto& place = last_layout_.items[static_cast<size_t>(hovered_index_)];
+        const auto& icon_rc = last_icon_rects_[static_cast<size_t>(hovered_index_)];
+        const float center_x = (icon_rc.left + icon_rc.right) * 0.5f;
         const std::wstring& label = items_[static_cast<size_t>(hovered_index_)].name;
 
-        float tip_w = 88.0f;
-        ComPtr<IDWriteTextLayout> layout;
-        if (gfx_ && gfx_->DWriteFactory() &&
-            SUCCEEDED(gfx_->DWriteFactory()->CreateTextLayout(
-                label.c_str(), static_cast<UINT32>(label.size()),
-                fmt_tooltip_.Get(), 220.0f, 24.0f, &layout))) {
-            DWRITE_TEXT_METRICS tm = {};
-            if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                tip_w = std::clamp(tm.widthIncludingTrailingWhitespace + 20.0f, 48.0f, 180.0f);
+        float tip_w = 84.0f;
+        if (dwrite) {
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(dwrite->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()),
+                                                   fmt_tooltip_.Get(), 220.0f, 24.0f, &layout))) {
+                DWRITE_TEXT_METRICS tm = {};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    tip_w = std::clamp(tm.widthIncludingTrailingWhitespace + 20.0f, 48.0f, 180.0f);
+                }
             }
         }
 
-        const float tip_bottom = std::max(28.0f, (bottom_anchor - place.size) - 8.0f);
-        const float tip_left = std::clamp(place.center - tip_w * 0.5f, 4.0f, w - tip_w - 4.0f);
+        const float tip_bottom = std::max(28.0f, icon_rc.top - 10.0f);
+        const float tip_left = std::clamp(center_x - tip_w * 0.5f, 4.0f, w - tip_w - 4.0f);
         const D2D1_RECT_F tip_rc = D2D1::RectF(tip_left, tip_bottom - 24.0f, tip_left + tip_w, tip_bottom);
-        DrawGlassPanel(ctx, tip_rc, 8.0f, theme::kPanelFillHi);
-
-        ComPtr<ID2D1SolidColorBrush> text_brush;
-        ctx->CreateSolidColorBrush(theme::kTextPrimary, &text_brush);
-        ctx->DrawText(label.c_str(), static_cast<UINT32>(label.size()), fmt_tooltip_.Get(), tip_rc, text_brush.Get());
+        DrawTooltipPill(ctx, tip_rc, theme::kRadiusTooltip);
+        DrawShadowedText(ctx, dwrite, label.c_str(), static_cast<uint32_t>(label.size()),
+                         fmt_tooltip_.Get(), tip_rc, theme::kTextPrimary, true);
     }
 
     surface_.EndDraw();
@@ -696,14 +749,13 @@ void BottomDockWindow::ActivateOrLaunchItem(size_t index) {
     if (index >= items_.size()) return;
     auto& item = items_[index];
 
-    // Prune closed HWNDs first.
     item.windows.erase(
         std::remove_if(item.windows.begin(), item.windows.end(),
                        [](HWND h) { return !IsWindow(h); }),
         item.windows.end());
 
     if (item.windows.empty()) {
-        ShellExecuteW(nullptr, L"open", item.exe_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        LaunchAppReliably(item.exe_path);
         if (index < bounce_start_ms_.size()) {
             bounce_start_ms_[index] = GetTickCount64();
             UpdateAnimationTimer();
@@ -711,23 +763,22 @@ void BottomDockWindow::ActivateOrLaunchItem(size_t index) {
         return;
     }
 
-    HWND fg = GetForegroundWindow();
-    bool any_fg = false;
-    for (HWND h : item.windows) {
-        if (h == fg) {
-            any_fg = true;
-            break;
-        }
-    }
-
     HWND target = item.windows.front();
-    if (any_fg) {
-        ShowWindow(fg, SW_MINIMIZE);
+    // Minimize if the user clicked the app that was actively focused right before clicking the dock.
+    if (target == last_external_fg_hwnd_ && !IsIconic(target)) {
+        ShowWindowAsync(target, SW_MINIMIZE);
     } else {
         if (IsIconic(target)) {
-            ShowWindow(target, SW_RESTORE);
+            ShowWindowAsync(target, SW_RESTORE);
+        }
+        DWORD target_pid = 0;
+        GetWindowThreadProcessId(target, &target_pid);
+        if (target_pid != 0) {
+            AllowSetForegroundWindow(target_pid);
         }
         SetForegroundWindow(target);
+        BringWindowToTop(target);
+        last_external_fg_hwnd_ = target;
     }
     ScheduleWindowRefresh();
 }
@@ -825,8 +876,7 @@ void BottomDockWindow::ShowContextMenu(int hit_index, POINT screen_pt) {
             break;
         case ID_BD_NEW_INSTANCE:
             if (valid) {
-                const auto& item = items_[static_cast<size_t>(hit_index)];
-                ShellExecuteW(nullptr, L"open", item.exe_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchAppReliably(items_[static_cast<size_t>(hit_index)].exe_path);
             }
             break;
         case ID_BD_CLOSE_WINDOW:
@@ -869,7 +919,7 @@ LRESULT BottomDockWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) 
     switch (msg) {
         case WM_WINDOWPOSCHANGING: {
             auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
-            if (wp) {
+            if (wp && custom_taskbar_active_) {
                 wp->hwndInsertAfter = raised_topmost_ ? HWND_TOPMOST : HWND_BOTTOM;
             }
             return 0;
@@ -890,11 +940,11 @@ LRESULT BottomDockWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) 
             if (wparam == kTimerDebounce) {
                 KillTimer(hwnd_, kTimerDebounce);
                 refresh_debounce_active_ = false;
-                if (!sleeping_) RefreshRunningWindows();
+                if (!sleeping_ && custom_taskbar_active_) RefreshRunningWindows();
                 return 0;
             }
             if (wparam == kTimerReconcile) {
-                if (!sleeping_) RefreshRunningWindows();
+                if (!sleeping_ && custom_taskbar_active_) RefreshRunningWindows();
                 return 0;
             }
             break;

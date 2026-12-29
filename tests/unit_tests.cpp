@@ -1,12 +1,14 @@
 #include "audio/fft.h"
 #include "audio/playlist.h"
 #include "core/config.h"
+#include "core/taskbar_manager.h"
 #include "telemetry/top_process_calc.h"
 #include "widgets/dock_math.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +17,11 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+static_assert(offsetof(kaishon::KaishonSystemProcessInfo, WorkingSetPrivateSize) == 8,
+              "SYSTEM_PROCESS_INFORMATION::WorkingSetPrivateSize must be at offset 0x08");
+#endif
 
 namespace {
 
@@ -37,8 +44,7 @@ void TestDockMagnificationMath() {
     using namespace kaishon::dock_math;
 
     // Cursor directly on icon returns exact S_max (1.62f).
-    const float exact_peak = ComputeTargetScale(200.0f, 200.0f);
-    EXPECT_NEAR(exact_peak, 1.62f, 1e-6f);
+    EXPECT_NEAR(ComputeTargetScale(200.0f, 200.0f), 1.62f, 1e-6f);
 
     // Cursor beyond or exactly at radius R returns exact 1.0f.
     EXPECT_NEAR(ComputeTargetScale(200.0f + kInfluenceRadius, 200.0f), 1.0f, 1e-6f);
@@ -53,10 +59,10 @@ void TestDockMagnificationMath() {
         EXPECT_TRUE(left >= 1.0f && left <= kMaxScale);
     }
 
-    // Halfway inside radius: cos^2(pi/4) = 0.5 -> scale = 1.0 + 0.5 * (1.62 - 1.0) = 1.31.
+    // Halfway inside radius: cos^2(pi/4) = 0.5 -> 1.31.
     EXPECT_NEAR(ComputeTargetScale(200.0f + kInfluenceRadius * 0.5f, 200.0f), 1.31f, 1e-5f);
 
-    // Edge inputs produce finite 1.0f (zero NaN/Inf).
+    // Edge inputs produce finite 1.0f.
     const float nan_val = std::numeric_limits<float>::quiet_NaN();
     const float inf_val = std::numeric_limits<float>::infinity();
     EXPECT_NEAR(ComputeTargetScale(nan_val, 100.0f), 1.0f, 1e-6f);
@@ -74,7 +80,22 @@ void TestDockMagnificationMath() {
         EXPECT_NEAR(gap, kIconGap, 1e-4f);
     }
 
-    // Smoothing converges to target and stops reporting movement.
+    // V2: Magnified hit-test accuracy — clicking shifted/reflowed icon resolves to exact rendered icon.
+    const DockLayout rest_layout = ComputeCenteredLayout(std::vector<float>(5, 1.0f), 400.0f, kBaseIconSize, kIconGap);
+    // Icon 0 shifts left when icon 2 zooms; clicking icon 0's live center hits index 0.
+    EXPECT_TRUE(layout.items[0].center < rest_layout.items[0].center);
+    EXPECT_TRUE(HitTestLayoutAxis(layout.items[0].center, layout, 2.0f) == 0);
+    EXPECT_TRUE(HitTestLayoutAxis(layout.items[2].center, layout, 2.0f) == 2);
+    EXPECT_TRUE(HitTestLayoutAxis(layout.items[4].center, layout, 2.0f) == 4);
+    // Clicking the outer left edge of magnified icon 0 (outside resting layout!) still hits icon 0.
+    const float shifted_left_click = layout.items[0].start + 2.0f;
+    EXPECT_TRUE(shifted_left_click < rest_layout.items[0].start);
+    EXPECT_TRUE(HitTestLayoutAxis(shifted_left_click, layout, 0.0f) == 0);
+    // Far outside returns -1.
+    EXPECT_TRUE(HitTestLayoutAxis(layout.container_start - 50.0f, layout, 2.0f) == -1);
+    EXPECT_TRUE(HitTestLayoutAxis(layout.container_end + 50.0f, layout, 2.0f) == -1);
+
+    // Smoothing converges and stops reporting movement.
     std::vector<float> curr(3, 1.0f);
     std::vector<float> targ = {1.62f, 1.0f, 1.31f};
     bool moving = false;
@@ -95,7 +116,6 @@ void TestFftEngine() {
     constexpr float kTargetFreq = 1000.0f;
     constexpr float kTwoPi = 6.28318530717958647692f;
 
-    // 1. Silence produces all zeros (no NaN / -Inf).
     std::array<float, kFftSize> silence{};
     std::array<float, kFftSize / 2> silence_mags{};
     std::array<float, kVisualizerBars> silence_bands{};
@@ -108,7 +128,6 @@ void TestFftEngine() {
         EXPECT_TRUE(b == 0.0f && std::isfinite(b));
     }
 
-    // 2. Pure 1 kHz sine wave at 44100 Hz peaks sharply in the exact ~1 kHz bin.
     std::array<float, kFftSize> sine{};
     for (size_t i = 0; i < kFftSize; ++i) {
         sine[i] = std::sin(kTwoPi * kTargetFreq * static_cast<float>(i) / kSampleRate);
@@ -128,7 +147,6 @@ void TestFftEngine() {
     const size_t expected_bin = AudioFft::FrequencyToBin(kTargetFreq, kSampleRate);
     EXPECT_TRUE(std::abs(static_cast<int>(peak_bin) - static_cast<int>(expected_bin)) <= 1);
     EXPECT_TRUE(peak_val > 0.7f);
-    // Far-away bin (e.g., ~5 kHz) must be near zero.
     const size_t far_bin = AudioFft::FrequencyToBin(5000.0f, kSampleRate);
     EXPECT_TRUE(mags[far_bin] < 0.02f);
 
@@ -148,7 +166,6 @@ void TestFftEngine() {
 void TestPlaylistStateMachine() {
     using namespace kaishon;
 
-    // Empty playlist never crashes or divides by zero.
     {
         PlaylistController pl(123);
         pl.SetTrackCount(0);
@@ -162,7 +179,6 @@ void TestPlaylistStateMachine() {
         }
     }
 
-    // Sequence mode stops at end on auto-advance.
     {
         PlaylistController pl(1);
         pl.SetMode(PlaybackMode::Sequence);
@@ -172,7 +188,6 @@ void TestPlaylistStateMachine() {
         EXPECT_TRUE(pl.Next(true) == -1);
     }
 
-    // LoopAll wraps around cleanly.
     {
         PlaylistController pl(2);
         pl.SetMode(PlaybackMode::LoopAll);
@@ -183,7 +198,6 @@ void TestPlaylistStateMachine() {
         EXPECT_TRUE(pl.Prev() == 2);
     }
 
-    // LoopOne always stays on same track on auto-advance.
     {
         PlaylistController pl(3);
         pl.SetMode(PlaybackMode::LoopOne);
@@ -191,11 +205,9 @@ void TestPlaylistStateMachine() {
         for (int i = 0; i < 6; ++i) {
             EXPECT_TRUE(pl.Next(true) == 2);
         }
-        // Manual next still moves forward.
         EXPECT_TRUE(pl.Next(false) == 3);
     }
 
-    // Shuffle visits every track exactly once per cycle without duplicates.
     {
         constexpr size_t kCount = 12;
         PlaylistController pl(42);
@@ -207,11 +219,10 @@ void TestPlaylistStateMachine() {
         for (size_t i = 1; i < kCount; ++i) {
             int idx = pl.Next(true);
             EXPECT_TRUE(idx >= 0 && idx < static_cast<int>(kCount));
-            EXPECT_TRUE(seen.insert(idx).second); // no duplicates
+            EXPECT_TRUE(seen.insert(idx).second);
         }
         EXPECT_TRUE(seen.size() == kCount);
 
-        // Second cycle also visits every track exactly once without immediate repeat at boundary.
         const int last_of_cycle_1 = pl.CurrentIndex();
         seen.clear();
         int first_of_cycle_2 = pl.Next(true);
@@ -224,7 +235,6 @@ void TestPlaylistStateMachine() {
         EXPECT_TRUE(seen.size() == kCount);
     }
 
-    // Random never repeats exact same index back-to-back when count > 1.
     {
         PlaylistController pl(99);
         pl.SetTrackCount(4, 0);
@@ -241,56 +251,90 @@ void TestPlaylistStateMachine() {
     std::cout << "[PASS] TestPlaylistStateMachine\n";
 }
 
-void TestTopProcessCalculator() {
+void TestTopProcessCalculatorAndDiskFormula() {
     using namespace kaishon;
-    constexpr uint64_t kWall = 20000000ULL; // 2.0 seconds in 100ns units
-    TopProcessCalculator calc(4); // 4 logical cores (like i3-1005G1: 2C/4T)
+    constexpr uint64_t kWall = 20000000ULL; // 2.0s in 100ns units
+    constexpr uint64_t kMB = 1024ULL * 1024ULL;
+    TopProcessCalculator calc(4); // 4 logical cores
 
+    // V2: Disk Active Time = clamp(100.0 - idlePct, 0.0, 100.0)
+    EXPECT_NEAR(ComputeDiskActivePercentFromIdle(100.0), 0.0, 1e-6);
+    EXPECT_NEAR(ComputeDiskActivePercentFromIdle(92.5), 7.5, 1e-6);
+    EXPECT_NEAR(ComputeDiskActivePercentFromIdle(0.0), 100.0, 1e-6);
+    EXPECT_NEAR(ComputeDiskActivePercentFromIdle(-15.0), 100.0, 1e-6);
+    EXPECT_NEAR(ComputeDiskActivePercentFromIdle(125.0), 0.0, 1e-6);
+    EXPECT_NEAR(ComputeDiskActivePercentFromIdle(std::numeric_limits<double>::quiet_NaN()), 0.0, 1e-6);
+
+    // V2: Grouped aggregation — 3 brave.exe PIDs x 150 MB = 450 MB beats 1 Code.exe PID x 300 MB!
     std::vector<ProcessSample> tick1 = {
         {0, "System Idle Process", 1000000ULL, 8192ULL},
-        {100, "brave.exe", 5000000ULL, 600ULL * 1024 * 1024},
-        {200, "msedge.exe", 2000000ULL, 1500ULL * 1024 * 1024},
-        {300, "shortlived.exe", 1000000ULL, 100ULL * 1024 * 1024}
+        {99, "Idle", 1000000ULL, 9999ULL * kMB},
+        {101, "brave.exe", 2000000ULL, 150ULL * kMB},
+        {102, "Brave.exe", 3000000ULL, 150ULL * kMB}, // case-insensitive grouping
+        {103, "BRAVE.EXE", 1000000ULL, 150ULL * kMB},
+        {200, "Code.exe", 4000000ULL, 300ULL * kMB},
+        {300, "shortlived.exe", 1000000ULL, 50ULL * kMB}
     };
     TopProcessResult r1 = calc.Update(tick1, kWall);
-    // PID 0 excluded from tracking and Top CPU.
-    EXPECT_TRUE(r1.top_cpu_pid != 0 || r1.top_cpu_pct == 0.0);
-    EXPECT_TRUE(r1.top_mem_name == "msedge.exe");
-    EXPECT_TRUE(r1.top_mem_pid == 200);
-    EXPECT_TRUE(calc.TrackedPidCount() == 3);
+    EXPECT_TRUE(r1.top_mem_name == "brave.exe");
+    EXPECT_TRUE(r1.top_mem_bytes == 450ULL * kMB);
+    EXPECT_TRUE(calc.TrackedPidCount() == 5); // PID 0 and "Idle" excluded; 101,102,103,200,300 tracked
 
-    // Tick 2: PID 0 gains huge time (must be ignored!), brave.exe uses 20M / (20M * 4) = 25%.
-    // shortlived.exe exits, newapp.exe spawns with extreme value to test clamping.
+    // Tick 2: brave.exe grouped CPU delta = (6+6+4)M = 16M / (20M * 4) = 20.0%
+    // Code.exe delta = 12M / (20M * 4) = 15.0% -> brave.exe wins grouped CPU!
     std::vector<ProcessSample> tick2 = {
-        {0, "System Idle Process", 900000000ULL, 999999999999ULL},
-        {100, "brave.exe", 25000000ULL, 700ULL * 1024 * 1024},
-        {200, "msedge.exe", 6000000ULL, 1600ULL * 1024 * 1024},
-        {400, "newapp.exe", 99999999ULL, 50ULL * 1024 * 1024}
+        {0, "System Idle Process", 999999999ULL, 999999999999ULL},
+        {101, "brave.exe", 8000000ULL, 150ULL * kMB},
+        {102, "Brave.exe", 9000000ULL, 150ULL * kMB},
+        {103, "BRAVE.EXE", 5000000ULL, 150ULL * kMB},
+        {200, "Code.exe", 16000000ULL, 300ULL * kMB},
+        {400, "newapp.exe", 99999999ULL, 50ULL * kMB}
     };
     TopProcessResult r2 = calc.Update(tick2, kWall);
-    EXPECT_TRUE(r2.top_cpu_pid == 100);
     EXPECT_TRUE(r2.top_cpu_name == "brave.exe");
-    EXPECT_NEAR(r2.top_cpu_pct, 25.0, 0.01);
-    EXPECT_TRUE(r2.top_mem_pid == 200);
-    EXPECT_TRUE(r2.top_mem_name == "msedge.exe");
-    // Dead PID 300 must be pruned.
-    EXPECT_TRUE(calc.TrackedPidCount() == 3);
+    EXPECT_NEAR(r2.top_cpu_pct, 20.0, 0.01);
+    EXPECT_TRUE(r2.top_mem_name == "brave.exe");
+    EXPECT_TRUE(r2.top_mem_bytes == 450ULL * kMB);
+    EXPECT_TRUE(calc.TrackedPidCount() == 5); // shortlived.exe pruned, newapp.exe added
 
     // Tick 3: extreme delta clamps cleanly to 100.0%.
     std::vector<ProcessSample> tick3 = {
-        {100, "brave.exe", 25000000ULL, 700ULL * 1024 * 1024},
-        {200, "msedge.exe", 6000000ULL, 1600ULL * 1024 * 1024},
-        {400, "newapp.exe", 500000000ULL, 50ULL * 1024 * 1024}
+        {400, "newapp.exe", 900000000ULL, 50ULL * kMB}
     };
     TopProcessResult r3 = calc.Update(tick3, kWall);
-    EXPECT_TRUE(r3.top_cpu_pid == 400);
+    EXPECT_TRUE(r3.top_cpu_name == "newapp.exe");
     EXPECT_NEAR(r3.top_cpu_pct, 100.0, 1e-6);
 
-    // FormatBytes sanity check.
-    EXPECT_TRUE(TopProcessCalculator::FormatBytes(1024ULL * 1024ULL * 480ULL) == "480 MB");
+    EXPECT_TRUE(TopProcessCalculator::FormatBytes(480ULL * kMB) == "480 MB");
     EXPECT_TRUE(TopProcessCalculator::FormatBytes(1524713390ULL) == "1.42 GB");
 
-    std::cout << "[PASS] TestTopProcessCalculator\n";
+    std::cout << "[PASS] TestTopProcessCalculatorAndDiskFormula\n";
+}
+
+void TestTaskbarStateMachine() {
+    using namespace kaishon;
+    const RectInt orig_work{0, 0, 1920, 1032}; // 48px native taskbar
+    const RectInt full_mon{0, 0, 1920, 1080};
+
+    TaskbarStateMachine sm;
+    sm.Initialize(orig_work, full_mon, TaskbarMode::CustomDock);
+    EXPECT_TRUE(sm.ShouldHideNativeTaskbar());
+    EXPECT_TRUE(sm.ActiveWorkArea() == full_mon);
+
+    // Toggle to NativeTaskbar restores exact original work area.
+    EXPECT_TRUE(sm.ToggleMode() == TaskbarMode::NativeTaskbar);
+    EXPECT_TRUE(!sm.ShouldHideNativeTaskbar());
+    EXPECT_TRUE(sm.ActiveWorkArea() == orig_work);
+
+    // Toggle back to CustomDock expands work area to full monitor.
+    EXPECT_TRUE(sm.ToggleMode() == TaskbarMode::CustomDock);
+    EXPECT_TRUE(sm.ShouldHideNativeTaskbar());
+    EXPECT_TRUE(sm.ActiveWorkArea() == full_mon);
+
+    // Restored work area invariant is ALWAYS the original work area.
+    EXPECT_TRUE(sm.ComputeRestoredWorkArea() == orig_work);
+
+    std::cout << "[PASS] TestTaskbarStateMachine\n";
 }
 
 void TestConfigPersistence() {
@@ -299,6 +343,7 @@ void TestConfigPersistence() {
     HudConfig cfg = HudConfig::MakeDefault();
     cfg.sysmon_enabled = false;
     cfg.dock_mode = DockZOrderMode::DesktopOnly;
+    cfg.hide_native_taskbar = false;
     cfg.music_folder = "C:\\Users\\Kaishon\\Music";
     cfg.music_volume = 0.42f;
     cfg.music_muted = true;
@@ -322,6 +367,7 @@ void TestConfigPersistence() {
     EXPECT_TRUE(!recovered);
     EXPECT_TRUE(loaded.sysmon_enabled == cfg.sysmon_enabled);
     EXPECT_TRUE(loaded.dock_mode == cfg.dock_mode);
+    EXPECT_TRUE(loaded.hide_native_taskbar == cfg.hide_native_taskbar);
     EXPECT_TRUE(loaded.music_folder == cfg.music_folder);
     EXPECT_NEAR(loaded.music_volume, cfg.music_volume, 1e-4f);
     EXPECT_TRUE(loaded.music_muted == cfg.music_muted);
@@ -331,7 +377,6 @@ void TestConfigPersistence() {
     EXPECT_TRUE(loaded.right_dock_apps == cfg.right_dock_apps);
     EXPECT_TRUE(loaded.bottom_dock_pinned == cfg.bottom_dock_pinned);
 
-    // Malformed JSON gracefully recovers to defaults.
     {
         std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
         ofs << "{ not valid json !!! [";
@@ -342,6 +387,7 @@ void TestConfigPersistence() {
     EXPECT_TRUE(bad_recovered);
     EXPECT_TRUE(bad_loaded.sysmon_enabled == true);
     EXPECT_TRUE(bad_loaded.dock_mode == DockZOrderMode::EdgeAutoReveal);
+    EXPECT_TRUE(bad_loaded.hide_native_taskbar == true);
     EXPECT_TRUE(bad_loaded.music_playback_mode == "loop_all");
 
     std::error_code ec;
@@ -356,7 +402,8 @@ int main() {
     TestDockMagnificationMath();
     TestFftEngine();
     TestPlaylistStateMachine();
-    TestTopProcessCalculator();
+    TestTopProcessCalculatorAndDiskFormula();
+    TestTaskbarStateMachine();
     TestConfigPersistence();
 
     std::cout << "\nSummary: " << g_passed << " checks passed, " << g_failed << " failed.\n";

@@ -15,7 +15,6 @@ std::wstring NormalizeExePath(const std::wstring& path) {
         return {};
     }
     std::wstring out = path;
-    // Strip surrounding quotes if present.
     if (out.size() >= 2 && out.front() == L'"' && out.back() == L'"') {
         out = out.substr(1, out.size() - 2);
     }
@@ -38,14 +37,26 @@ std::wstring ExtractDisplayName(const std::wstring& path) {
     }
 }
 
-bool ResolveShortcutPath(const std::wstring& lnk_path,
-                         std::wstring& out_target_path,
-                         std::wstring& out_display_name) {
-    out_target_path = lnk_path;
-    out_display_name = ExtractDisplayName(lnk_path);
+namespace {
+std::wstring ExpandEnv(const wchar_t* raw) {
+    if (!raw || raw[0] == L'\0') return {};
+    wchar_t expanded[MAX_PATH * 2] = {};
+    DWORD ex = ExpandEnvironmentStringsW(raw, expanded, ARRAYSIZE(expanded));
+    return (ex > 0 && ex < ARRAYSIZE(expanded)) ? std::wstring(expanded) : std::wstring(raw);
+}
+} // namespace
+
+bool ResolveShortcutFull(const std::wstring& lnk_path, ResolvedShortcut& out_info) {
+    out_info = {};
+    out_info.target_path = lnk_path;
+    out_info.display_name = ExtractDisplayName(lnk_path);
 
     std::wstring lower = NormalizeExePath(lnk_path);
     if (lower.size() < 4 || lower.substr(lower.size() - 4) != L".lnk") {
+        try {
+            out_info.working_dir = std::filesystem::path(lnk_path).parent_path().wstring();
+        } catch (...) {
+        }
         return true;
     }
 
@@ -64,25 +75,85 @@ bool ResolveShortcutPath(const std::wstring& lnk_path,
         return false;
     }
 
-    wchar_t target[MAX_PATH] = {};
+    wchar_t target[MAX_PATH * 2] = {};
     WIN32_FIND_DATAW fd = {};
-    if (SUCCEEDED(shell_link->GetPath(target, MAX_PATH, &fd, SLGP_RAWPATH)) && target[0] != L'\0') {
-        wchar_t expanded[MAX_PATH] = {};
-        DWORD ex = ExpandEnvironmentStringsW(target, expanded, MAX_PATH);
-        out_target_path = (ex > 0 && ex < MAX_PATH) ? expanded : target;
+    if (SUCCEEDED(shell_link->GetPath(target, ARRAYSIZE(target), &fd, SLGP_RAWPATH)) && target[0] != L'\0') {
+        out_info.target_path = ExpandEnv(target);
+    }
+
+    wchar_t args[1024] = {};
+    if (SUCCEEDED(shell_link->GetArguments(args, ARRAYSIZE(args))) && args[0] != L'\0') {
+        out_info.arguments = args;
+    }
+
+    wchar_t workdir[MAX_PATH * 2] = {};
+    if (SUCCEEDED(shell_link->GetWorkingDirectory(workdir, ARRAYSIZE(workdir))) && workdir[0] != L'\0') {
+        out_info.working_dir = ExpandEnv(workdir);
+    } else if (!out_info.target_path.empty()) {
+        try {
+            out_info.working_dir = std::filesystem::path(out_info.target_path).parent_path().wstring();
+        } catch (...) {
+        }
     }
 
     return true;
 }
 
+bool ResolveShortcutPath(const std::wstring& lnk_path,
+                         std::wstring& out_target_path,
+                         std::wstring& out_display_name) {
+    ResolvedShortcut info;
+    const bool ok = ResolveShortcutFull(lnk_path, info);
+    out_target_path = std::move(info.target_path);
+    out_display_name = std::move(info.display_name);
+    return ok;
+}
+
+bool LaunchAppReliably(const std::wstring& raw_path) {
+    if (raw_path.empty()) return false;
+
+    ResolvedShortcut info;
+    ResolveShortcutFull(raw_path, info);
+    if (info.target_path.empty()) return false;
+
+    if (info.working_dir.empty()) {
+        try {
+            info.working_dir = std::filesystem::path(info.target_path).parent_path().wstring();
+        } catch (...) {
+        }
+    }
+
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.lpVerb = L"open";
+    sei.lpFile = info.target_path.c_str();
+    sei.lpParameters = info.arguments.empty() ? nullptr : info.arguments.c_str();
+    sei.lpDirectory = info.working_dir.empty() ? nullptr : info.working_dir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+
+    if (ShellExecuteExW(&sei)) {
+        return true;
+    }
+
+    // Fallback: try launching the original path directly (e.g., UWP shell shortcut).
+    if (info.target_path != raw_path) {
+        SHELLEXECUTEINFOW sei2 = {};
+        sei2.cbSize = sizeof(sei2);
+        sei2.lpVerb = L"open";
+        sei2.lpFile = raw_path.c_str();
+        sei2.nShow = SW_SHOWNORMAL;
+        return ShellExecuteExW(&sei2) == TRUE;
+    }
+    return false;
+}
+
 void IconCache::Initialize(GraphicsDevice& gfx) {
     gfx_ = &gfx;
-    cache_.clear();
     per_ctx_cache_.clear();
 }
 
 void IconCache::Clear() {
-    cache_.clear();
     per_ctx_cache_.clear();
 }
 
@@ -133,7 +204,6 @@ ID2D1Bitmap* IconCache::GetIconForPath(ID2D1DeviceContext* ctx, const std::wstri
     HICON hicon = nullptr;
     bool owned = false;
 
-    // Prefer high-DPI SHIL_EXTRALARGE (48x48) or SHIL_JUMBO via SHGetFileInfoW + SHGetImageList.
     SHFILEINFOW sfi = {};
     if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
         ComPtr<IImageList> image_list;
@@ -154,7 +224,6 @@ ID2D1Bitmap* IconCache::GetIconForPath(ID2D1DeviceContext* ctx, const std::wstri
     }
 
     if (!hicon) {
-        // Fallback to standard generic application icon.
         hicon = LoadIconW(nullptr, IDI_APPLICATION);
         owned = false;
     }

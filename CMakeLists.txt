@@ -27,6 +27,7 @@ target_include_directories(kaishon_json INTERFACE "${nlohmann_json_SOURCE_DIR}/i
 # Pure cross-platform core logic library (compiled & unit-tested on both Windows and Linux).
 add_library(kaishon_core STATIC
     src/core/config.cpp
+    src/core/taskbar_manager.cpp
     src/telemetry/top_process_calc.cpp
     src/audio/fft.cpp
     src/audio/playlist.cpp
@@ -97,6 +98,7 @@ if(WIN32)
         windowscodecs
         pdh
         psapi
+        winmm
         uuid
     )
 

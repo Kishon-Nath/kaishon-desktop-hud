@@ -39,7 +39,7 @@ public:
     bool Initialize();
     void Shutdown();
 
-    // Performs one telemetry sample (GetSystemTimes, GlobalMemoryStatusEx, PDH, NtQuerySystemInformation).
+    // Performs one telemetry sample (GetSystemTimes, GlobalMemoryStatusEx, PDH % Idle Time, NtQuerySystemInformation).
     // Only called when SysMon is enabled and desktop is not sleeping.
     void Sample();
 
@@ -72,9 +72,9 @@ private:
     // Wall clock baseline for process CPU delta
     uint64_t prev_wall_time_ = 0;
 
-    // PDH Disk counter
+    // PDH Disk % Idle Time counter (matches Windows Task Manager Active Time = 100 - idle)
     PDH_HQUERY pdh_query_ = nullptr;
-    PDH_HCOUNTER pdh_disk_counter_ = nullptr;
+    PDH_HCOUNTER disk_idle_counter_ = nullptr;
     bool pdh_primed_ = false;
 
     // Dynamically loaded ntdll function + reusable buffer

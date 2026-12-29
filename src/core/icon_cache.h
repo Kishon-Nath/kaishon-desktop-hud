@@ -7,10 +7,23 @@
 
 namespace kaishon {
 
-// Resolves .lnk shortcuts to target paths using IShellLinkW.
+struct ResolvedShortcut {
+    std::wstring target_path;
+    std::wstring arguments;
+    std::wstring working_dir;
+    std::wstring display_name;
+};
+
+// Resolves .lnk shortcuts (target path, arguments, working directory, display name) using IShellLinkW.
+bool ResolveShortcutFull(const std::wstring& lnk_path, ResolvedShortcut& out_info);
+
+// Compatibility helper for callers needing target + display name.
 bool ResolveShortcutPath(const std::wstring& lnk_path,
                          std::wstring& out_target_path,
                          std::wstring& out_display_name);
+
+// Reliably launches an app or shortcut using ShellExecuteExW with explicit lpDirectory.
+bool LaunchAppReliably(const std::wstring& raw_path);
 
 // Normalizes executable paths for reliable case-insensitive matching across docks and running windows.
 std::wstring NormalizeExePath(const std::wstring& path);
@@ -37,7 +50,6 @@ private:
     ComPtr<ID2D1Bitmap> CreateBitmapFromHicon(ID2D1DeviceContext* ctx, HICON hicon);
 
     GraphicsDevice* gfx_ = nullptr;
-    std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> cache_;
     std::unordered_map<ID2D1DeviceContext*, std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>>> per_ctx_cache_;
 };
 
