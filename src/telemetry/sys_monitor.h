@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <pdh.h>
+#include <pdhmsg.h>
 
 #include "top_process_calc.h"
 

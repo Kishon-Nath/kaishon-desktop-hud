@@ -5,6 +5,8 @@
 #include "../core/icon_cache.h"
 #include "dock_math.h"
 
+#include <shellapi.h>
+
 #include <functional>
 #include <string>
 #include <vector>

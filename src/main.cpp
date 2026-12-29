@@ -56,7 +56,7 @@ struct AppContext {
 
     void UpdateEdgeTimer() {
         if (!controller_hwnd) return;
-        const bool should_run = (config.dock_mode == DockZOrderMode::EdgeAutoReveal) && !sleeping_;
+        const bool should_run = (config.dock_mode == DockZOrderMode::EdgeAutoReveal) && !sleeping;
         if (should_run && !edge_timer_running) {
             SetTimer(controller_hwnd, kTimerEdgeReveal, kEdgeRevealIntervalMs, nullptr);
             edge_timer_running = true;
