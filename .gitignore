@@ -1,0 +1,7 @@
+build/
+build-linux/
+dist/
+*.zip
+*.user
+*.suo
+.vs/
